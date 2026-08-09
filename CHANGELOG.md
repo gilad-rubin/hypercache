@@ -19,6 +19,7 @@
 - The undocumented `cache_key()` normalization convention was removed; unsupported values must use explicit `inputs=` / `config=` shaping.
 - A forced refresh arriving during a normal same-key computation now waits and then recomputes; previously it joined the normal flight and silently skipped its refresh callback.
 - `CacheService.close()` now refuses to close the store while computations or background refreshes are active.
+- `DiskCacheStore` creates its directory and database on first use instead of at construction, so building a store — which rendering a configuration form does for every component it describes — no longer scatters empty cache directories. `close()` before first use is a no-op.
 
 ### Changed
 

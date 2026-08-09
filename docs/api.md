@@ -197,7 +197,7 @@ new code:
 All stores implement the `CacheStore` protocol (`get`, `set`, `delete`, `clear`, `items`, `close`):
 
 - `MemoryStore(max_entries=1024)` — in-memory LRU, thread-safe. Ignores TTL on write; expired entries are dropped on read or via `delete_expired()`, and `max_entries` bounds memory either way.
-- `DiskCacheStore(cache_dir)` — disk-backed via `diskcache`, safe across threads and processes.
+- `DiskCacheStore(cache_dir)` — disk-backed via `diskcache`, safe across threads and processes. The directory and its database are created on the first read or write, so constructing a store (as rendering a configuration form does for every component it describes) leaves no cache files behind.
 
 ## Telemetry
 
