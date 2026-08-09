@@ -5,7 +5,7 @@ from collections import OrderedDict
 from collections.abc import Iterator
 from datetime import timedelta
 from pathlib import Path
-from typing import Protocol
+from typing import Any, Protocol
 
 from .types import CacheEntry
 
@@ -67,34 +67,56 @@ class MemoryStore:
 
 
 class DiskCacheStore:
+    """Disk-backed store. The directory and its database are created on the
+    first read or write, not at construction: constructing a store is what
+    rendering a configuration form does to every component it describes, and
+    that must leave no cache files behind."""
+
     def __init__(self, cache_dir: Path) -> None:
-        try:
-            import diskcache as dc
-        except ModuleNotFoundError as exc:  # pragma: no cover
-            raise ModuleNotFoundError(
-                "DiskCacheStore requires `diskcache`. Install it with `pip install diskcache` "
-                "(a base dependency of hypercache; a missing module means a broken install)."
-            ) from exc
-        self._cache = dc.Cache(str(cache_dir))
+        self._cache_dir = Path(cache_dir)
+        self._cache: Any | None = None
+        self._open_lock = threading.Lock()
+
+    def _open(self) -> Any:
+        cache = self._cache
+        if cache is not None:
+            return cache
+        with self._open_lock:
+            if self._cache is None:
+                try:
+                    import diskcache as dc
+                except ModuleNotFoundError as exc:  # pragma: no cover
+                    raise ModuleNotFoundError(
+                        "DiskCacheStore requires `diskcache`. Install it with "
+                        "`pip install diskcache` (a base dependency of hypercache; a missing "
+                        "module means a broken install)."
+                    ) from exc
+                self._cache = dc.Cache(str(self._cache_dir))
+            return self._cache
 
     def get(self, key: str) -> CacheEntry | None:
-        return self._cache.get(key)
+        return self._open().get(key)
 
     def set(self, key: str, entry: CacheEntry, ttl: timedelta | None = None) -> None:
         expire = None if ttl is None else ttl.total_seconds()
-        self._cache.set(key, entry, expire=expire)
+        self._open().set(key, entry, expire=expire)
 
     def delete(self, key: str) -> None:
-        self._cache.pop(key, None)
+        self._open().pop(key, None)
 
     def clear(self) -> None:
-        self._cache.clear()
+        self._open().clear()
 
     def items(self) -> Iterator[tuple[str, CacheEntry]]:
-        for key in self._cache.iterkeys():
-            entry = self._cache.get(key)
+        cache = self._open()
+        for key in cache.iterkeys():
+            entry = cache.get(key)
             if entry is not None:
                 yield key, entry
 
     def close(self) -> None:
-        self._cache.close()
+        with self._open_lock:
+            cache = self._cache
+            if cache is None:
+                return None
+            cache.close()

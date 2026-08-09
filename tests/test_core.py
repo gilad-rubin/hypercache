@@ -39,6 +39,28 @@ def test_diskcache_store_round_trip(tmp_path):
     assert cache.get(key) == {"text": "world"}
 
 
+def test_diskcache_store_creates_nothing_until_first_use(tmp_path):
+    cache_dir = tmp_path / "disk"
+    cache = CacheService(DiskCacheStore(cache_dir))
+
+    # Constructing a store is what rendering a configuration form does to every
+    # component it describes; only real cache traffic may write to disk.
+    assert not cache_dir.exists()
+
+    cache.put(CacheService.make_key({"prompt": "hello"}), {"text": "world"})
+
+    assert cache_dir.exists()
+
+
+def test_diskcache_store_close_before_first_use_creates_nothing(tmp_path):
+    cache_dir = tmp_path / "disk"
+    store = DiskCacheStore(cache_dir)
+
+    store.close()
+
+    assert not cache_dir.exists()
+
+
 def test_run_uses_config_and_operation():
     def _config(self):
         return {"model": self.model}
