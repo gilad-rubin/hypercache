@@ -561,3 +561,27 @@ def _counting_result(instance) -> dict[str, int]:
 def _slow_counting_result(instance) -> dict[str, int]:
     time.sleep(0.02)
     return _counting_result(instance)
+
+
+def test_cache_policy_accepts_seconds_or_timedelta():
+    from datetime import timedelta
+
+    from hypercache import CachePolicy
+
+    policy = CachePolicy(ttl=3600, stale=60.5)
+    assert policy.ttl == timedelta(hours=1)
+    assert policy.stale == timedelta(seconds=60.5)
+    assert CachePolicy(ttl=timedelta(hours=1)).ttl == timedelta(hours=1)
+    assert CachePolicy().ttl is None
+
+
+def test_cache_policy_rejects_other_ttl_and_stale_types():
+    import pytest
+
+    from hypercache import CachePolicy
+
+    for bad in ("3600", True, [1], object()):
+        with pytest.raises(TypeError, match="ttl"):
+            CachePolicy(ttl=bad)
+        with pytest.raises(TypeError, match="stale"):
+            CachePolicy(stale=bad)

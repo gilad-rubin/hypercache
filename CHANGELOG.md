@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased]
+
+### Changed
+
+- `CachePolicy` `ttl` and `stale` accept a `timedelta` or a number of seconds (stored as a `timedelta`); anything else raises `TypeError` at construction instead of failing at the first call.
+
 ## [0.3.0] - 2026-07-11
 
 ### Fixed

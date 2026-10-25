@@ -16,14 +16,26 @@ class CacheMode(Enum):
     REFRESH = "refresh"
 
 
+def _as_timedelta(name: str, value: object) -> timedelta | None:
+    if value is None or isinstance(value, timedelta):
+        return value
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return timedelta(seconds=value)
+    raise TypeError(
+        f"CachePolicy.{name} must be a timedelta or a number of seconds, got {type(value).__name__}"
+    )
+
+
 @dataclass(frozen=True)
 class CachePolicy:
-    ttl: timedelta | None = None
-    stale: timedelta | None = None
+    ttl: timedelta | float | None = None  # a timedelta, or seconds; stored as a timedelta
+    stale: timedelta | float | None = None
     cache_none: bool = False
     refresh_in_background: bool = False
 
     def __post_init__(self) -> None:
+        for name in ("ttl", "stale"):
+            object.__setattr__(self, name, _as_timedelta(name, getattr(self, name)))
         if self.ttl is not None and self.stale is not None and self.stale >= self.ttl:
             raise ValueError("stale must be shorter than ttl")
 
