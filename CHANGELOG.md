@@ -8,6 +8,8 @@
 
 ### Fixed
 
+- A Pydantic model or dataclass whose fields have aliases reads back from a structured entry. It was saved by field name and read by alias, so a required field made every call recompute and an optional one came back as its default. Entries already kept read back too, except where one field's alias is another field's name: there a field can come back with the other's value, so raise that method's `version`.
+- A Pydantic model reads back with the same fields unset, at any depth; every field came back set, so `model_dump(exclude_unset=True)` changed after a cache hit.
 - A cancelled call no longer fails the callers that share its computation: one of those waiting computes instead, and the others wait for it. An error of the computation itself still reaches every caller.
 - The structured codec rebuilds only an enum, a dataclass or a Pydantic model. An entry naming anything else, or a module or class that exits as it loads, is evicted and recomputed; it could call what it named, or end the process.
 

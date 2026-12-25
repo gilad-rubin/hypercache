@@ -175,8 +175,22 @@ def parse(self, document_id: str) -> list[Invoice]: ...
 
 The public `serialize_structured_value` / `deserialize_structured_value` functions remain
 available for direct `CacheService.run` use and custom integrations. The codec stores a
-self-describing JSON-safe envelope (`{"__hypercache__": "structured:v1", "type": "module:QualName", "data": {...}}`), so a fresh process rebuilds the original type without registering anything. Nested and root containers, models, `Optional`/`Union` fields, enums, tuples, sets, frozensets, `bytes`, `Path`, `datetime`/`date`/`time`, `Decimal`, and `UUID` fields round-trip. Two constraints:
+self-describing JSON-safe envelope (`{"__hypercache__": "structured:v1", "type": "module:QualName", "data": {...}}`), so a fresh process rebuilds the original type without registering anything. Nested and root containers, models, `Optional`/`Union` fields, enums, tuples, sets, frozensets, `bytes`, `Path`, `datetime`/`date`/`time`, `Decimal`, and `UUID` fields round-trip.
 
+A Pydantic model comes back with the value of every field, whatever its aliases, and with the same
+fields unset, so `model_dump(exclude_unset=True)` says the same before and after, at any depth. Its
+fields are read by alias or name. The envelope gains `by_name` only for a model that this would
+mix up (true: by the fields' own names alone; false: in the model's default way), and `unset` only
+when a field was left unset. Constraints:
+
+- A model is dumped and read back once as it is saved, to find the names that give it back. A field
+  its own dump leaves out (`exclude=True`) comes back as its default.
+- An entry from an earlier version does not say how to read it. Where one field's alias is another
+  field's name, a field can come back with the other's value: raise that method's `version`.
+- A union comes back as another of its classes when nothing in their dumps tells them apart: give
+  them a discriminator.
+- Before Pydantic 2.11, a field with an alias comes back only in a model, and only when it is
+  written and read by the same alias (`alias=`, `alias_generator=`).
 - The type must be importable (`module:QualName`) — locally defined classes raise at serialize time.
 - Every leaf must be JSON-safe or one of the explicitly supported types above; unsupported values and non-finite floats raise `TypeError` instead of leaking backend-specific objects into the envelope.
 - Deserialization imports the recorded module, so only load cache data you trust (the default `DiskCacheStore` already pickles, which carries the same trust requirement).
