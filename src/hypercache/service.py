@@ -4,17 +4,19 @@ import asyncio
 import logging
 import threading
 from collections.abc import Awaitable, Callable, Iterator, Mapping
-from concurrent.futures import Future
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
-from contextvars import ContextVar
-from dataclasses import dataclass, replace
+from contextvars import ContextVar, copy_context
+from dataclasses import dataclass, field, replace
 from datetime import timedelta
+from functools import partial
 from pathlib import Path
 from typing import Any, TypeVar
 
 from .keys import build_key, instance_name, make_key
 from .observer import CacheTelemetry, _emit
-from .stores import CacheStore, DiskCacheStore, MemoryStore
+from .redis_store import CacheUnavailable
+from .stores import CacheStore, DiskCacheStore, MemoryStore, RedisCacheStore
 from .types import CacheEntry, CacheKey, CacheMode, CachePolicy, CacheResult, utc_now
 
 log = logging.getLogger(__name__)
@@ -22,6 +24,7 @@ T = TypeVar("T")
 _active_flight_keys: ContextVar[frozenset[str]] = ContextVar(
     "hypercache_active_flight_keys", default=frozenset()
 )
+_store_threads = ThreadPoolExecutor(thread_name_prefix="hypercache-store")
 
 
 @dataclass(frozen=True)
@@ -37,6 +40,20 @@ class _ActiveFlight:
     mode: CacheMode
 
 
+@dataclass
+class _Eviction:
+    """One key's eviction that waits for a store thread; whoever carries it out holds `lock`."""
+
+    lock: threading.Lock = field(default_factory=threading.Lock)
+    is_due: bool = True
+
+
+class _LeaderStopped(Exception):
+    """A flight ended with no answer because its leader was stopped.
+
+    Each waiter asks again. No caller sees this."""
+
+
 class CacheService:
     def __init__(self, store: CacheStore) -> None:
         self._store = store
@@ -47,6 +64,8 @@ class CacheService:
         self._refresh_tasks: set[asyncio.Task[None]] = set()
         self._flights: dict[str, _ActiveFlight] = {}
         self._flight_lock = threading.Lock()
+        self._evictions: dict[str, _Eviction] = {}
+        self._eviction_lock = threading.Lock()
         self._closed = False
 
     @classmethod
@@ -57,6 +76,10 @@ class CacheService:
     def disk(cls, cache_dir: Path) -> CacheService:
         return cls(DiskCacheStore(cache_dir))
 
+    @classmethod
+    def redis(cls, url: str | None = None, **options: Any) -> CacheService:
+        return cls(RedisCacheStore(url, **options))
+
     @staticmethod
     def make_key(payload: Mapping[str, Any]) -> str:
         return make_key(payload)
@@ -64,6 +87,8 @@ class CacheService:
     def get(self, key: str) -> Any | None:
         try:
             entry = self.get_entry(key)
+        except CacheUnavailable:
+            return None
         except Exception:
             log.exception(
                 "Failed to read cache entry for key %s; treating it as missing.",
@@ -75,6 +100,7 @@ class CacheService:
         return entry.value
 
     def get_entry(self, key: str) -> CacheEntry | None:
+        self._settle_eviction(key)
         entry = self._store.get(key)
         if entry is None:
             return None
@@ -101,10 +127,47 @@ class CacheService:
             expires_at=expires_at,
             payload=dict(payload or {}),
         )
+        self._settle_eviction(key)
         self._store.set(key, entry, ttl_value)
 
     def delete(self, key: str) -> None:
-        self._store.delete(key)
+        """Evict `key`. A store's failure is logged, never raised over what the caller cleans up.
+
+        On an event loop a store that waits on a network is asked from another thread, and this
+        returns at once. A later read or write of `key` here comes after the eviction.
+        """
+        if self._waits_on_network() and _is_on_event_loop():
+            with self._eviction_lock:
+                self._evictions.setdefault(key, _Eviction()).is_due = True
+            _store_threads.submit(copy_context().run, self._settle_eviction, key)
+        else:
+            self._evict(key)
+
+    def _settle_eviction(self, key: str) -> None:
+        """Carry out the eviction of `key` still due, or wait for the caller already at it.
+
+        Nobody waits for the thread queue: with every store thread waiting, it would never move.
+        """
+        eviction = self._evictions.get(key)
+        if eviction is None:
+            return
+        with eviction.lock:
+            with self._eviction_lock:
+                if not eviction.is_due:
+                    return
+                eviction.is_due = False
+            self._evict(key)
+            with self._eviction_lock:
+                if not eviction.is_due:
+                    del self._evictions[key]
+
+    def _evict(self, key: str) -> None:
+        try:
+            self._store.delete(key)
+        except Exception:
+            log.warning(
+                "Failed to evict cache entry for key %s; it stays in the store.", key, exc_info=True
+            )
 
     def clear(self) -> None:
         self._store.clear()
@@ -188,34 +251,7 @@ class CacheService:
                 serialize=serialize,
             )
 
-        prepared = self._prepare_call(
-            request=request,
-            policy=policy,
-            mode=mode,
-            deserialize=deserialize,
-            operation=operation,
-            start_refresh=start_refresh,
-        )
-        if isinstance(prepared, CacheResult):
-            return prepared
-        if prepared is None:
-            return self._complete_miss(
-                request,
-                compute(),
-                policy=policy,
-                serialize=serialize,
-                mode=mode,
-                operation=operation,
-            )
-        while not prepared.is_leader:
-            if not prepared.refresh_after:
-                return self._complete_shared(
-                    prepared.future.result(), mode=mode, operation=operation
-                )
-            try:
-                prepared.future.result()
-            except Exception:
-                pass
+        while True:
             prepared = self._prepare_call(
                 request=request,
                 policy=policy,
@@ -224,18 +260,39 @@ class CacheService:
                 operation=operation,
                 start_refresh=start_refresh,
             )
-            assert isinstance(prepared, _Flight)
-        return self._run_leader(
-            request,
-            prepared.future,
-            policy=policy,
-            mode=mode,
-            compute=compute,
-            serialize=serialize,
-            deserialize=deserialize,
-            operation=operation,
-            start_refresh=start_refresh,
-        )
+            if isinstance(prepared, CacheResult):
+                return prepared
+            if prepared is None:
+                return self._complete_miss(
+                    request,
+                    compute(),
+                    policy=policy,
+                    serialize=serialize,
+                    mode=mode,
+                    operation=operation,
+                )
+            if prepared.is_leader:
+                return self._run_leader(
+                    request,
+                    prepared.future,
+                    policy=policy,
+                    mode=mode,
+                    compute=compute,
+                    serialize=serialize,
+                    deserialize=deserialize,
+                    operation=operation,
+                    start_refresh=start_refresh,
+                )
+            try:
+                result = prepared.future.result()
+            except _LeaderStopped:
+                continue
+            except Exception:
+                if prepared.refresh_after:
+                    continue
+                raise
+            if not prepared.refresh_after:
+                return self._complete_shared(result, mode=mode, operation=operation)
 
     async def arun(
         self,
@@ -269,34 +326,8 @@ class CacheService:
                 serialize=serialize,
             )
 
-        prepared = self._prepare_call(
-            request=request,
-            policy=policy,
-            mode=mode,
-            deserialize=deserialize,
-            operation=operation,
-            start_refresh=start_refresh,
-        )
-        if isinstance(prepared, CacheResult):
-            return prepared
-        if prepared is None:
-            return self._complete_miss(
-                request,
-                await compute(),
-                policy=policy,
-                serialize=serialize,
-                mode=mode,
-                operation=operation,
-            )
-        while not prepared.is_leader:
-            if not prepared.refresh_after:
-                result = await self._await_flight(prepared.future)
-                return self._complete_shared(result, mode=mode, operation=operation)
-            try:
-                await self._await_flight(prepared.future)
-            except Exception:
-                pass
-            prepared = self._prepare_call(
+        while True:
+            prepared = await self._aprepare_call(
                 request=request,
                 policy=policy,
                 mode=mode,
@@ -304,18 +335,39 @@ class CacheService:
                 operation=operation,
                 start_refresh=start_refresh,
             )
-            assert isinstance(prepared, _Flight)
-        return await self._arun_leader(
-            request,
-            prepared.future,
-            policy=policy,
-            mode=mode,
-            compute=compute,
-            serialize=serialize,
-            deserialize=deserialize,
-            operation=operation,
-            start_refresh=start_refresh,
-        )
+            if isinstance(prepared, CacheResult):
+                return prepared
+            if prepared is None:
+                return self._complete_miss(
+                    request,
+                    await compute(),
+                    policy=policy,
+                    serialize=serialize,
+                    mode=mode,
+                    operation=operation,
+                )
+            if prepared.is_leader:
+                return await self._arun_leader(
+                    request,
+                    prepared.future,
+                    policy=policy,
+                    mode=mode,
+                    compute=compute,
+                    serialize=serialize,
+                    deserialize=deserialize,
+                    operation=operation,
+                    start_refresh=start_refresh,
+                )
+            try:
+                result = await self._await_flight(prepared.future)
+            except _LeaderStopped:
+                continue
+            except Exception:
+                if prepared.refresh_after:
+                    continue
+                raise
+            if not prepared.refresh_after:
+                return self._complete_shared(result, mode=mode, operation=operation)
 
     def _prepare_call(
         self,
@@ -335,11 +387,36 @@ class CacheService:
             operation=operation,
             start_refresh=start_refresh,
         )
+        return self._begin_call(cached, request.key, mode)
+
+    async def _aprepare_call(
+        self,
+        *,
+        request: CacheKey,
+        policy: CachePolicy,
+        mode: CacheMode,
+        deserialize: Callable[[Any], T] | None,
+        operation: str,
+        start_refresh: Callable[[], bool],
+    ) -> CacheResult | _Flight | None:
+        cached = await self._aread_hit(
+            request=request,
+            policy=policy,
+            mode=mode,
+            deserialize=deserialize,
+            operation=operation,
+            start_refresh=start_refresh,
+        )
+        return self._begin_call(cached, request.key, mode)
+
+    def _begin_call(
+        self, cached: CacheResult | None, key: str, mode: CacheMode
+    ) -> CacheResult | _Flight | None:
         if cached is not None:
             return cached
         if mode is CacheMode.BYPASS:
             return None
-        return self._begin_flight(request.key, mode)
+        return self._begin_flight(key, mode)
 
     def _run_leader(
         self,
@@ -389,7 +466,7 @@ class CacheService:
         start_refresh: Callable[[], bool],
     ) -> CacheResult:
         with self._lead_flight(request.key, flight):
-            result = self._read_hit(
+            result = await self._aread_hit(
                 request=request,
                 policy=policy,
                 mode=mode,
@@ -397,17 +474,72 @@ class CacheService:
                 operation=operation,
                 start_refresh=start_refresh,
             )
-            if result is None:
-                result = self._complete_miss(
-                    request,
-                    await compute(),
+            if result is not None:
+                self._finish_flight(request.key, flight, result)
+                return result
+            value, wrote = await compute(), False
+            try:
+                wrote = await self._off_loop(
+                    self._write_value,
+                    key=request.key,
+                    payload=request.payload,
+                    value=value,
                     policy=policy,
                     serialize=serialize,
-                    mode=mode,
-                    operation=operation,
                 )
-            self._finish_flight(request.key, flight, result)
+            finally:
+                result = self._report_miss(
+                    request, value, wrote=wrote, mode=mode, operation=operation
+                )
+                self._finish_flight(request.key, flight, result)
             return result
+
+    def _waits_on_network(self) -> bool:
+        return getattr(self._store, "waits_on_network", False)
+
+    async def _off_loop(self, call: Callable[..., T], /, **arguments: Any) -> T:
+        """`call`, on the store threads when the store waits on a network, so the loop goes on.
+
+        A cancelled caller leaves once the call has ended, so what it evicts next is not written
+        after.
+        """
+        if not self._waits_on_network():
+            return call(**arguments)
+        work = asyncio.get_running_loop().run_in_executor(
+            _store_threads, partial(copy_context().run, partial(call, **arguments))
+        )
+        try:
+            return await asyncio.shield(work)
+        except asyncio.CancelledError:
+            await asyncio.wait({work})
+            raise
+
+    async def _aread_hit(
+        self,
+        *,
+        request: CacheKey,
+        policy: CachePolicy,
+        mode: CacheMode,
+        deserialize: Callable[[Any], T] | None,
+        operation: str,
+        start_refresh: Callable[[], bool],
+    ) -> CacheResult | None:
+        cached = await self._off_loop(
+            self._read_cached_value,
+            key=request.key,
+            payload=request.payload,
+            policy=policy,
+            mode=mode,
+            deserialize=deserialize,
+        )
+        if cached is None:
+            return None
+        return self._complete_hit(
+            cached,
+            mode=mode,
+            operation=operation,
+            start_refresh=start_refresh,
+        )
 
     def _read_hit(
         self,
@@ -444,8 +576,11 @@ class CacheService:
         active_token = _active_flight_keys.set(_active_flight_keys.get() | {key})
         try:
             yield
-        except BaseException as error:
+        except Exception as error:
             self._fail_flight(key, flight, error)
+            raise
+        except BaseException:
+            self._fail_flight(key, flight, _LeaderStopped())
             raise
         finally:
             _active_flight_keys.reset(active_token)
@@ -502,10 +637,11 @@ class CacheService:
         self,
         key: str,
         flight: Future[CacheResult],
-        error: BaseException,
+        error: Exception,
     ) -> None:
         with self._flight_lock:
-            flight.set_exception(error)
+            if not flight.done():
+                flight.set_exception(error)
             active = self._flights.get(key)
             if active is not None and active.future is flight:
                 self._flights.pop(key)
@@ -575,6 +711,17 @@ class CacheService:
             policy=policy,
             serialize=serialize,
         )
+        return self._report_miss(request, value, wrote=wrote, mode=mode, operation=operation)
+
+    def _report_miss(
+        self,
+        request: CacheKey,
+        value: Any,
+        *,
+        wrote: bool,
+        mode: CacheMode,
+        operation: str,
+    ) -> CacheResult:
         _emit(
             CacheTelemetry(
                 hit=False,
@@ -607,6 +754,8 @@ class CacheService:
 
         try:
             entry = self.get_entry(key)
+        except CacheUnavailable:
+            return None
         except Exception:
             log.exception(
                 "Failed to read cache entry for key %s; recomputing without cache.",
@@ -627,10 +776,7 @@ class CacheService:
                 payload.get("operation"),
                 exc_info=True,
             )
-            try:
-                self.delete(key)
-            except Exception:
-                log.exception("Failed to evict unreadable cache entry for key %s", key)
+            self.delete(key)
             return None
         if not entry.is_stale(policy.stale):
             return CacheResult(
@@ -679,7 +825,10 @@ class CacheService:
             payload=dict(payload),
         )
         try:
+            self._settle_eviction(key)
             self._store.set(key, entry, policy.ttl)
+        except CacheUnavailable:
+            return False
         except Exception:
             log.exception(
                 "Failed to write cache entry for key %s; the computed value is "
@@ -759,7 +908,8 @@ class CacheService:
         async def runner() -> None:
             try:
                 value = await compute()
-                self._write_value(
+                await self._off_loop(
+                    self._write_value,
                     key=key,
                     payload=payload,
                     value=value,
@@ -792,6 +942,14 @@ def _coerce_ttl(*, ttl: timedelta | None, ttl_seconds: int | None) -> timedelta 
     if ttl_seconds is not None:
         return timedelta(seconds=ttl_seconds)
     return None
+
+
+def _is_on_event_loop() -> bool:
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return False
+    return True
 
 
 def _consume_future_exception(future: asyncio.Future[CacheResult]) -> None:

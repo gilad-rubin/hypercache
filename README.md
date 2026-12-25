@@ -6,7 +6,7 @@ Explicit, persistent caching for expensive Python functions and methods.
 
 - Caches expensive calls (API calls, embeddings, LLM generations)
 - Works with sync and async methods
-- Persists across restarts (disk-backed; the `CacheStore` protocol makes additional backends like Redis straightforward to add)
+- Persists across restarts (on disk, or in Redis or Valkey shared by many processes; the `CacheStore` protocol takes other backends)
 - Normalizes non-hashable inputs (dicts, Pydantic models, dataclasses, bytes)
 - Supports TTL, stale windows, and background refresh
 
@@ -194,6 +194,49 @@ from hypercache import DiskCacheStore
 cache = CacheService(DiskCacheStore(Path("./cache")))
 ```
 
+## Shared cache in Redis
+
+`pip install "hypercache[redis]"`, then point the store at a Redis or Valkey server. Every
+process that uses the same `prefix` shares its entries:
+
+```python
+from datetime import timedelta
+from hypercache import CacheService
+
+cache = CacheService.redis(
+    "rediss://cache.internal:6380/0",
+    prefix="my-app:prod:",
+    default_ttl=timedelta(days=7),
+    hmac_key=signing_key,
+    ssl_ca_certs="/etc/ssl/internal-ca.pem",
+)
+```
+
+- **Connection**: opened on the first read or write, with one second to connect and one to answer
+  (`socket_connect_timeout=`, `socket_timeout=`). Other keywords go to `redis.Redis.from_url`. Pass
+  `client=` instead of a URL to share one client, and its connection pool, between stores; `close()`
+  leaves a client you passed in open.
+- **When the server is down or hangs**, a command that times out or loses its connection starts a cooldown of
+  `outage_cooldown_seconds=` (15 by default), shared by every store over that client. Until it ends, reads and
+  writes give up at once and calls compute without the cache. Then one caller asks the server again, and the
+  others go on without it until it answers. Calls already waiting when the server hangs each wait out their own
+  `socket_timeout`, side by side. `clear()`, `items()` and `delete_matching()` raise `CacheUnavailable`
+  (`hypercache.redis_store`) during a cooldown, so a clear that did not happen is never taken for one that did.
+- **Async methods never wait for Redis on the event loop**: `arun`, and so an `async` method with `@cached`, asks it
+  from threads of hypercache's own. A store you write yourself gets the same with `waits_on_network = True` on
+  its class. The synchronous methods (`run`, `get`, `put`, `clear`) do wait where they are called.
+- **Entries are JSON, never pickle.** A value that JSON would change, such as a tuple or an int key, is
+  returned to the caller and not stored. Use `@cached(structured=True)`, or pass `serializer=` and
+  `deserializer=`.
+- **`hmac_key=`** signs each entry together with its key, so an entry somebody edited or copied to
+  another key is evicted and recomputed. Set it when anyone else can write to the server: a structured
+  entry names the class to rebuild. Only an enum, a dataclass or a Pydantic model is ever rebuilt, and an entry
+  that names anything else is evicted, but unsigned it can still choose which of those.
+- **`clear()`** and **`items()`** walk the prefix with `SCAN`, never `KEYS` or `FLUSHDB`. `clear()` refuses a
+  store with no prefix.
+- **`default_ttl=`** applies to entries whose policy has no `ttl`. Without either, an entry stays until
+  the server evicts it, so give the server a `maxmemory` and an eviction policy.
+
 ## Structured return values
 
 For Pydantic-style models and dataclasses (`pip install "hypercache[pydantic]"` — Pydantic
@@ -276,10 +319,11 @@ Embedder.embed.clear(embedder)                 # delete all entries for this met
 
 ## Production notes
 
-- **Thread safety**: `MemoryStore` serializes access on a lock (background refreshes write from daemon threads); `DiskCacheStore` is safe across threads and processes.
+- **Thread safety**: `MemoryStore` serializes access on a lock (background refreshes write from daemon threads); `DiskCacheStore` is safe across threads and processes, and `RedisCacheStore` across machines.
 - **Cache failures never lose a successful result**: serialization and store-write failures are logged; the caller still gets the computed value. Store-read failures are treated as misses.
+- **Evicting is best effort**: `delete()` and a cached method's `invalidate()` log a store's failure and never raise it, so cleaning up after an error cannot hide that error. The entry then stays in the store. On a running event loop with a Redis store they return at once and the eviction follows on another thread; a later read or write of that key through the same `CacheService` comes after it.
 - **Bad entries recover**: a failed background refresh logs and keeps serving the stale value; an entry that fails to deserialize is evicted and recomputed.
-- **In-process single-flight**: concurrent sync threads or async tasks missing the same key share one computation. A forced refresh waits behind normal work and then recomputes once, so it is never mistaken for a normal result. `BYPASS` calls remain independent. Coordination is per `CacheService`, not distributed across processes.
+- **In-process single-flight**: concurrent sync threads or async tasks missing the same key share one computation. A forced refresh waits behind normal work and then recomputes once, so it is never mistaken for a normal result. When the caller that computes is cancelled, one of those waiting computes instead; an error of the computation itself reaches them all. `BYPASS` calls remain independent. Coordination is per `CacheService`, not distributed across processes.
 - **Safe shutdown**: call `close()` only after foreground calls and background refreshes finish. It raises `RuntimeError` rather than closing a store out from under active work.
 - **Typed keys**: equal-looking values of different types (`Path("x")` and `"x"`, tuple and list, UUID and string) key separately. Version 0.3 uses a new injective key schema, so 0.2.x entries cold-miss once after upgrade.
 

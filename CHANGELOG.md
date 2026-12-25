@@ -2,8 +2,18 @@
 
 ## [Unreleased]
 
+### Added
+
+- `RedisCacheStore` and `CacheService.redis(...)`: a cache in Redis or Valkey that many processes share (`pip install "hypercache[redis]"`). Entries are JSON with their timestamps, optionally signed with `hmac_key=`; `redis` is imported and connected on the first read or write. A server that is down or hangs costs the cache and never the answer, and async methods never wait for it on the event loop.
+
+### Fixed
+
+- A cancelled call no longer fails the callers that share its computation: one of those waiting computes instead, and the others wait for it. An error of the computation itself still reaches every caller.
+- The structured codec rebuilds only an enum, a dataclass or a Pydantic model. An entry naming anything else, or a module or class that exits as it loads, is evicted and recomputed; it could call what it named, or end the process.
+
 ### Changed
 
+- `CacheService.delete()` and a cached method's `invalidate()` log a store's failure instead of raising it, so cleaning up after an error cannot hide that error.
 - `CachePolicy` `ttl` and `stale` accept a `timedelta` or a number of seconds (stored as a `timedelta`); anything else raises `TypeError` at construction instead of failing at the first call.
 
 ## [0.3.0] - 2026-07-11

@@ -7,6 +7,7 @@ from datetime import timedelta
 from pathlib import Path
 from typing import Any, Protocol
 
+from .redis_store import RedisCacheStore as RedisCacheStore
 from .types import CacheEntry
 
 

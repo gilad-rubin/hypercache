@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import base64
 import math
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import fields, is_dataclass
 from datetime import date, datetime, time
 from decimal import Decimal
@@ -34,8 +34,13 @@ def serialize_structured_value(value: Any) -> Any:
 
 
 def deserialize_structured_value(value: Any) -> Any:
-    """Rebuild values encoded by :func:`serialize_structured_value`."""
-    return _from_plain_data(value)
+    """Rebuild values encoded by :func:`serialize_structured_value`.
+
+    A named module or class that exits as it loads is refused like any other unreadable value."""
+    try:
+        return _from_plain_data(value)
+    except SystemExit as stop:
+        raise TypeError("A class this cache entry names exits as it is rebuilt") from stop
 
 
 def _to_plain_data(value: Any) -> Any:
@@ -107,7 +112,7 @@ def _from_plain_data(value: Any, *, expected_type: Any | None = None) -> Any:
     if isinstance(value, Mapping) and MARKER in value:
         marker = value[MARKER]
         if marker == STRUCTURED_V1:
-            nested_type = _load_type(value["type"])
+            nested_type = _load_type(value["type"], _structured_kind)
             return _from_plain_data(value["data"], expected_type=nested_type)
         if marker == DICT_V1:
             if get_origin(expected_type) is dict:
@@ -124,7 +129,7 @@ def _from_plain_data(value: Any, *, expected_type: Any | None = None) -> Any:
         if marker == UUID_V1:
             return UUID(value["data"])
         if marker == ENUM_V1:
-            enum_type = _load_type(value["type"])
+            enum_type = _load_type(value["type"], _is_enum_type)
             return enum_type(_from_plain_data(value["data"]))
         if marker == TUPLE_V1:
             if get_origin(expected_type) is tuple:
@@ -263,6 +268,10 @@ def _structured_kind(value_type: type[Any]) -> str | None:
     return None
 
 
+def _is_enum_type(value_type: type[Any]) -> bool:
+    return issubclass(value_type, Enum)
+
+
 def _is_pydantic_instance(value: Any) -> bool:
     return hasattr(value, "model_dump") and callable(value.model_dump)
 
@@ -287,11 +296,12 @@ def _type_path(value_type: type[Any]) -> str:
     return f"{value_type.__module__}:{value_type.__qualname__}"
 
 
-def _load_type(type_path: str) -> type[Any]:
+def _load_type(type_path: str, is_expected: Callable[[type[Any]], object]) -> type[Any]:
+    """The class a kept value names, chosen by whoever wrote it, if it is of the marker's kind."""
     module_name, qualname = type_path.split(":", 1)
     value: Any = import_module(module_name)
     for part in qualname.split("."):
         value = getattr(value, part)
-    if not isinstance(value, type):
-        raise TypeError(f"{type_path!r} did not resolve to a type")
+    if not isinstance(value, type) or not is_expected(value):
+        raise TypeError(f"{type_path!r} cannot be rebuilt from a cache entry of this kind")
     return value
