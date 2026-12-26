@@ -7,6 +7,8 @@ Iterating on an AI pipeline means re-running the same evaluation set after every
 A two-component pipeline — embed, then generate — with one disk store shared by both:
 
 ```python
+from __future__ import annotations
+
 from pathlib import Path
 
 from hypercache import CachePolicy, CacheService, DiskCacheStore, cached

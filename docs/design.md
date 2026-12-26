@@ -103,7 +103,7 @@ more dangerous than documenting the boundary.
 ## What this library adds
 
 - Async-aware caching (sync and async methods, same API)
-- Persistent backends (disk-backed; the `CacheStore` protocol makes additional backends like Redis straightforward to add)
+- Persistent backends (disk, and Redis or Valkey; the `CacheStore` protocol takes other backends)
 - Recursive normalization of non-hashable inputs
 - TTL, stale windows, background refresh
 - Version-aware cache invalidation

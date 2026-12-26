@@ -9,6 +9,8 @@ pip install hypercache
 ## Basic usage
 
 ```python
+from __future__ import annotations
+
 from hypercache import CachePolicy, CacheService, MemoryStore, cached
 
 
