@@ -4,18 +4,26 @@
 
 ### Added
 
+- `max_size_bytes=` on `DiskCacheStore` and `CacheService.disk`. The disk cache always dropped its oldest entries past 1 GiB without saying so; that is still the default, now documented, logged as a warning at 90%, and lifted by `None`.
 - `RedisCacheStore` and `CacheService.redis(...)`: a cache in Redis or Valkey that many processes share (`pip install "hypercache[redis]"`). Entries are JSON with their timestamps, optionally signed with `hmac_key=`; `redis` is imported and connected on the first read or write. A server that is down or hangs costs the cache and never the answer, and async methods never wait for it on the event loop.
 
 ### Fixed
 
+- Two arguments no longer share a key, and so an answer, when they differ only in what a Pydantic dump leaves out (a field of a subclass, the class itself, an `exclude=True` field, a masked value) or are two classes of named tuple.
+- A structured entry gives back every model, dataclass and named tuple in its own class; a subclass came back as the class its field declares, without its own fields, and a named tuple as a tuple. A value that cannot be given back is returned to the caller and not cached. Entries already kept stay as they are, so raise that method's `version` if it returns such a value.
+- One unreadable disk entry no longer stops `delete_expired()`, `delete_matching()` and `Method.clear()`: it is logged and evicted, as in Redis.
+- An async cached call no longer holds the event loop, for up to 60 seconds, while another program holds a disk cache's database.
 - A Pydantic model or dataclass whose fields have aliases reads back from a structured entry. It was saved by field name and read by alias, so a required field made every call recompute and an optional one came back as its default. Entries already kept read back too, except where one field's alias is another field's name: there a field can come back with the other's value, so raise that method's `version`.
 - A Pydantic model reads back with the same fields unset, at any depth; every field came back set, so `model_dump(exclude_unset=True)` changed after a cache hit.
 - A cancelled call no longer fails the callers that share its computation: one of those waiting computes instead, and the others wait for it. An error of the computation itself still reaches every caller.
-- The structured codec rebuilds only an enum, a dataclass or a Pydantic model. An entry naming anything else, or a module or class that exits as it loads, is evicted and recomputed; it could call what it named, or end the process.
+- The structured codec rebuilds only an enum, a dataclass, a named tuple or a Pydantic model. An entry naming anything else, or a module or class that exits as it loads, is evicted and recomputed; it could call what it named, or end the process.
 
 ### Changed
 
 - `CacheService.delete()` and a cached method's `invalidate()` log a store's failure instead of raising it, so cleaning up after an error cannot hide that error.
+- A Pydantic model argument that holds a nested model, or a value its dump leaves out, has a new key, and so has a named tuple: such entries cold-miss once. Every other key is unchanged.
+- An argument whose `exclude=True` field holds an unsupported type now raises `TypeError`, as any other unsupported value does; shape the call with `inputs=`.
+- A store's flag for being asked off the event loop is `waits_on_io`; `waits_on_network` still works. On an event loop, `CacheService.delete()` and `invalidate()` now return at once with a disk store too.
 - `CachePolicy` `ttl` and `stale` accept a `timedelta` or a number of seconds (stored as a `timedelta`); anything else raises `TypeError` at construction instead of failing at the first call.
 
 ## [0.3.0] - 2026-07-11

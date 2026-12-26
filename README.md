@@ -194,6 +194,17 @@ from hypercache import DiskCacheStore
 cache = CacheService(DiskCacheStore(Path("./cache")))
 ```
 
+**The folder holds 1 GiB unless you say otherwise.** Past `max_size_bytes`, each write drops the
+oldest entries, and what they held is computed, and paid for, again. A warning is logged once the
+folder is 90% full. Set the limit to what your entries need, or to `None` to keep everything:
+
+```python
+cache = CacheService.disk(Path("./cache"), max_size_bytes=20 * 1024**3)
+cache = CacheService.disk(Path("./cache"), max_size_bytes=None)
+```
+
+The folder takes the limit of whoever opened it last, so give every program that shares it the same one.
+
 ## Shared cache in Redis
 
 `pip install "hypercache[redis]"`, then point the store at a Redis or Valkey server. Every
@@ -223,14 +234,14 @@ cache = CacheService.redis(
   `socket_timeout`, side by side. `clear()`, `items()` and `delete_matching()` raise `CacheUnavailable`
   (`hypercache.redis_store`) during a cooldown, so a clear that did not happen is never taken for one that did.
 - **Async methods never wait for Redis on the event loop**: `arun`, and so an `async` method with `@cached`, asks it
-  from threads of hypercache's own. A store you write yourself gets the same with `waits_on_network = True` on
-  its class. The synchronous methods (`run`, `get`, `put`, `clear`) do wait where they are called.
+  from threads of hypercache's own. A store you write yourself gets the same with `waits_on_io = True` on
+  its class, and `DiskCacheStore` has it too. The synchronous methods (`run`, `get`, `put`, `clear`) do wait where they are called.
 - **Entries are JSON, never pickle.** A value that JSON would change, such as a tuple or an int key, is
   returned to the caller and not stored. Use `@cached(structured=True)`, or pass `serializer=` and
   `deserializer=`.
 - **`hmac_key=`** signs each entry together with its key, so an entry somebody edited or copied to
   another key is evicted and recomputed. Set it when anyone else can write to the server: a structured
-  entry names the class to rebuild. Only an enum, a dataclass or a Pydantic model is ever rebuilt, and an entry
+  entry names the class to rebuild. Only an enum, a dataclass, a named tuple or a Pydantic model is ever rebuilt, and an entry
   that names anything else is evicted, but unsigned it can still choose which of those.
 - **`clear()`** and **`items()`** walk the prefix with `SCAN`, never `KEYS` or `FLUSHDB`. `clear()` refuses a
   store with no prefix.
@@ -321,10 +332,11 @@ Embedder.embed.clear(embedder)                 # delete all entries for this met
 
 - **Thread safety**: `MemoryStore` serializes access on a lock (background refreshes write from daemon threads); `DiskCacheStore` is safe across threads and processes, and `RedisCacheStore` across machines.
 - **Cache failures never lose a successful result**: serialization and store-write failures are logged; the caller still gets the computed value. Store-read failures are treated as misses.
-- **Evicting is best effort**: `delete()` and a cached method's `invalidate()` log a store's failure and never raise it, so cleaning up after an error cannot hide that error. The entry then stays in the store. On a running event loop with a Redis store they return at once and the eviction follows on another thread; a later read or write of that key through the same `CacheService` comes after it.
-- **Bad entries recover**: a failed background refresh logs and keeps serving the stale value; an entry that fails to deserialize is evicted and recomputed.
+- **Evicting is best effort**: `delete()` and a cached method's `invalidate()` log a store's failure and never raise it, so cleaning up after an error cannot hide that error. The entry then stays in the store. On a running event loop with a disk or Redis store they return at once and the eviction follows on another thread; a later read or write of that key through the same `CacheService` comes after it.
+- **Bad entries recover**: a failed background refresh logs and keeps serving the stale value; an entry that fails to deserialize is evicted and recomputed. An entry the disk or Redis store cannot read at all, such as a pickle of a class since renamed, is logged and evicted wherever it is met, so `delete_expired()`, `delete_matching()` and `Method.clear()` go on past it.
 - **In-process single-flight**: concurrent sync threads or async tasks missing the same key share one computation. A forced refresh waits behind normal work and then recomputes once, so it is never mistaken for a normal result. When the caller that computes is cancelled, one of those waiting computes instead; an error of the computation itself reaches them all. `BYPASS` calls remain independent. Coordination is per `CacheService`, not distributed across processes.
 - **Safe shutdown**: call `close()` only after foreground calls and background refreshes finish. It raises `RuntimeError` rather than closing a store out from under active work.
+- **The event loop never waits for the disk**: `arun`, and so an `async` method with `@cached`, reads and writes a `DiskCacheStore` from threads of hypercache's own, so another program holding the folder's database costs that call and no other.
 - **Typed keys**: equal-looking values of different types (`Path("x")` and `"x"`, tuple and list, UUID and string) key separately. Version 0.3 uses a new injective key schema, so 0.2.x entries cold-miss once after upgrade.
 
 ## Design principles

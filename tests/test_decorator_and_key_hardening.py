@@ -230,6 +230,11 @@ class Search(BaseModel):
         return "***"
 
 
+class OpenSize(BaseModel):
+    model_config = ConfigDict(extra="allow")
+    size: int = Field(alias="maxSize")
+
+
 class Folder(BaseModel):
     name: str
     parent: Optional[Folder] = Field(None, exclude=True, repr=False)
@@ -289,6 +294,11 @@ DAY_1, DAY_2 = (DateFilter(name="day", since=since) for since in (1, 2))
             Search(anything=Filter(name="day")),
             Search(anything={"name": "day"}),
             id="a model and the dict it dumps to",
+        ),
+        pytest.param(
+            OpenSize(maxSize=1, size=7),
+            OpenSize(maxSize=2, size=7),
+            id="a field behind an extra field of its name",
         ),
         pytest.param(Celsius(20), Fahrenheit(20), id="two named tuples"),
         pytest.param(Celsius(20), (20,), id="a named tuple and a tuple"),

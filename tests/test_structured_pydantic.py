@@ -318,6 +318,7 @@ def keep_and_read(value: Any) -> Any:
         pytest.param(StrictLimit(maxSize=7), id="extra fields forbidden"),
         pytest.param(OpenLimit(maxSize=7, colour="red"), id="extra fields kept"),
         pytest.param(OpenSize(size=7), id="an extra field with a field's name"),
+        pytest.param(OpenSize(maxSize=3, size=7), id="a field and an extra field of its name"),
         pytest.param(
             ReadUnderAnotherName(**{"maxSize": 7, "in": "lb", "text": "t"}),
             id="read and written by different names",
