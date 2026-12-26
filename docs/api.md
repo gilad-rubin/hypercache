@@ -32,6 +32,34 @@ Validation happens at decoration (import) time, not first call:
 - `@cached` supports instance methods only. Plain functions and `@staticmethod`/`@classmethod` descriptors visible to `@cached` are rejected at decoration time. If an outer decorator hides that shape until binding (for example, `@staticmethod` placed above `@cached`), the first call raises a clear `TypeError`.
 - `structured=True` is mutually exclusive with `serialize=` and `deserialize=`.
 
+### Upgrading from 0.2.x
+
+**The default cache attribute changed from `_cache` to `cache` in 0.3.0**, and the class must now
+declare it. A class that still uses `_cache` with a bare `@cached(...)` fails while it is being
+defined:
+
+```text
+TypeError: Embedder.embed uses @cached(cache='cache') but Embedder does not declare `cache: CacheService | None`.
+```
+
+On Python 3.9 to 3.11 this `TypeError` arrives as the cause of a `RuntimeError`. To keep the old
+name, declare it and pass it to the decorator:
+
+```python
+class Embedder:
+    _cache: CacheService | None
+
+    @cached(cache="_cache")
+    def embed(self, text: str) -> dict: ...
+```
+
+Or rename `self._cache` to `self.cache` and declare `cache: CacheService | None`.
+
+A `@cached` method also returns the value itself now. In 0.2.x it returned a `CacheResult`, so
+remove `.value` from those calls.
+
+### Calling a cached method
+
 If the cache attribute resolves to `None`, the method runs uncached. Hypercache never
 removes control-looking keyword arguments from a method call; names such as
 `_cache_mode` remain ordinary application parameters.
@@ -53,6 +81,7 @@ If the value the method returns fails to serialize, the computed value is still 
 cache = CacheService(store)          # from any CacheStore
 cache = CacheService.memory()        # convenience: in-memory
 cache = CacheService.disk(path)      # convenience: disk-backed, 1 GiB (max_size_bytes=)
+cache = CacheService.redis(url)       # convenience: Redis or Valkey, shared by many processes
 ```
 
 ### Methods
@@ -223,10 +252,70 @@ All stores implement the `CacheStore` protocol (`get`, `set`, `delete`, `clear`,
 
 - `MemoryStore(max_entries=1024)` — in-memory LRU, thread-safe. Ignores TTL on write; expired entries are dropped on read or via `delete_expired()`, and `max_entries` bounds memory either way.
 - `DiskCacheStore(cache_dir, max_size_bytes=1024**3)` — disk-backed via `diskcache`, safe across threads and processes. Past `max_size_bytes` each write drops the oldest entries, with one warning at 90% of it; `None` sets no limit. The limit is kept in the folder, and the last program to open it sets it. An entry that cannot be read is logged, evicted and treated as missing. The directory and its database are created on the first read or write, so constructing a store (as rendering a configuration form does for every component it describes) leaves no cache files behind.
+- `RedisCacheStore(url, ...)`: entries in Redis or Valkey, shared by every process that uses the same prefix. See [Redis and Valkey](#redis-and-valkey).
 
 A store whose calls wait on a disk or a network says so with `waits_on_io = True` on its class, and
 `arun` then calls it from hypercache's own threads, never on the event loop. `DiskCacheStore` and
 `RedisCacheStore` do. The flag's first name, `waits_on_network`, still works.
+
+## Redis and Valkey
+
+Install the extra with `pip install "hypercache[redis]"`. `CacheService.redis(url, **options)` returns
+a `CacheService` over `RedisCacheStore(url, **options)`:
+
+```python
+from datetime import timedelta
+from hypercache import CacheService
+
+cache = CacheService.redis(
+    "redis://localhost:6379/0",
+    prefix="my-app:prod:",
+    default_ttl=timedelta(days=7),
+)
+```
+
+Every option except `url` is keyword-only:
+
+| Option | Default | Meaning |
+|--------|---------|---------|
+| `url` | `None` | Server address, for `redis.Redis.from_url`. Pass exactly one of `url` and `client`, or construction raises `ValueError` |
+| `client` | `None` | A synchronous client you already have. `close()` leaves it open, and its own timeouts apply |
+| `prefix` | `"hypercache:"` | Start of every key. A missing final `:` is added |
+| `default_ttl` | `None` | Lifetime, as a `timedelta` or seconds, of entries whose policy has no `ttl`. With neither, an entry has no expiry |
+| `hmac_key` | `None` | `bytes` or `str` that signs each entry together with its key. An empty key raises `ValueError` |
+| `serializer`, `deserializer` | `None` | Functions that turn a value into JSON-safe data and back, for the whole store |
+| `socket_connect_timeout` | `1.0` | Seconds to wait for a connection. Used with `url` only |
+| `socket_timeout` | `1.0` | Seconds to wait for an answer. Used with `url` only |
+| `outage_cooldown_seconds` | `15.0` | Seconds to leave the server alone after it gives no answer |
+| `scan_count` | `500` | `COUNT` hint for the `SCAN` behind `clear()` and `items()` |
+| any other keyword | | Passed to `redis.Redis.from_url`, such as `ssl_ca_certs=`. With `client`, raises `ValueError` |
+
+**Connection.** Construction does not import `redis` or connect; the first read or write does both. If
+the `redis` package is missing, cached calls log the `ImportError` and compute without the cache.
+
+**What can be stored.** Entries are JSON, never pickle. A value that JSON would change, such as a tuple
+or a dict with int keys, is returned to the caller and not stored, and the error is logged. Use
+`@cached(structured=True)`, or pass `serializer=` and `deserializer=`.
+
+**Signing.** With `hmac_key=`, an entry that was edited, copied to another key, or written without that
+key is evicted and recomputed. Give every process that shares a prefix the same key, or each evicts what
+the others wrote.
+
+**Outages.** A connection error or a timeout starts the cooldown, which all stores over one `client`
+share. Until it ends, no command is sent:
+
+| Call | During the cooldown |
+|------|---------------------|
+| `run`, `arun`, cached methods | Compute without the cache |
+| `get(key)` | Returns `None` |
+| `delete(key)`, `Method.invalidate(...)` | Log a warning; the entry stays in the server |
+| `get_entry`, `put`, `clear`, `delete_expired`, `delete_matching`, `Method.clear(...)` | Raise `CacheUnavailable` |
+
+`CacheUnavailable` is a `ConnectionError`; import it from `hypercache.redis_store`. After the cooldown one
+caller tries the server, and the others go on without it until it answers.
+
+**Clearing.** `clear()` deletes only the keys under `prefix`, found with `SCAN`. With an empty prefix it
+raises `ValueError`.
 
 ## Telemetry
 

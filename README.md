@@ -26,12 +26,77 @@ Explicit, persistent caching for expensive Python functions and methods.
 pip install hypercache
 ```
 
+## Basic usage
+
+Decorate a method, and a repeated call with the same inputs returns the stored result:
+
+```python
+from __future__ import annotations
+
+import asyncio
+from datetime import timedelta
+from hypercache import CachePolicy, CacheService, MemoryStore, cached
+
+
+async def call_embedding_api(text: str) -> dict:
+    # Stand-in for your provider's client.
+    print(f"calling the API for {text!r}")
+    return {"vector": [0.1, 0.2, 0.3]}
+
+
+def _embedder_config(self) -> dict:
+    return {"model": self.model, "dimensions": self.dimensions}
+
+
+class Embedder:
+    cache: CacheService | None
+
+    def __init__(self, model: str = "text-embedding-3-large", dimensions: int = 1536):
+        self.cache = CacheService(MemoryStore(max_entries=512))
+        self.model = model
+        self.dimensions = dimensions
+
+    @cached(
+        policy=CachePolicy(
+            ttl=timedelta(hours=6),
+            stale=timedelta(minutes=30),
+            refresh_in_background=True,
+        ),
+        config=_embedder_config,
+    )
+    async def embed(self, text: str) -> dict:
+        return await call_embedding_api(text)
+
+
+async def main() -> None:
+    embedder = Embedder()
+    print(await embedder.embed("hello"))  # computes
+    print(await embedder.embed("hello"))  # cache hit
+
+
+asyncio.run(main())
+```
+
+The API is called once, and both calls print the same result:
+
+```text
+calling the API for 'hello'
+{'vector': [0.1, 0.2, 0.3]}
+{'vector': [0.1, 0.2, 0.3]}
+```
+
+- **Inputs** are auto-captured from the function signature. No duplicate parameter lists.
+- **`config=`** explicitly declares which instance state affects the cache key. No hidden method lookups.
+  Without it, two instances of the same class produce **identical** keys — see [Two instances, one cache](https://github.com/gilad-rubin/hypercache/blob/main/docs/design.md#two-instances-one-cache-why-config-is-load-bearing).
+- **`version=`** defaults to `"v1"` and lets you invalidate all cached values when the implementation changes.
+- **`policy=`** defaults to `CachePolicy()` when you do not need TTL or stale behavior.
+
 ## Documentation
 
-- [Quickstart](docs/quickstart.md)
-- [Eval loops](docs/eval-loops.md) — make iterative AI-pipeline evaluation affordable: change one parameter, recompute only the affected calls
-- [Design decisions](docs/design.md)
-- [API reference](docs/api.md)
+- [Quickstart](https://github.com/gilad-rubin/hypercache/blob/main/docs/quickstart.md)
+- [Eval loops](https://github.com/gilad-rubin/hypercache/blob/main/docs/eval-loops.md) — make iterative AI-pipeline evaluation affordable: change one parameter, recompute only the affected calls
+- [Design decisions](https://github.com/gilad-rubin/hypercache/blob/main/docs/design.md)
+- [API reference](https://github.com/gilad-rubin/hypercache/blob/main/docs/api.md)
 
 ## Observe cache telemetry
 
@@ -99,45 +164,6 @@ for e in events:
 # hit=False stale=False wrote=True mode='normal'
 # hit=True stale=False wrote=False mode='normal'
 ```
-
-## Basic usage
-
-```python
-from __future__ import annotations
-
-from datetime import timedelta
-from hypercache import CachePolicy, CacheService, MemoryStore, cached
-
-
-def _embedder_config(self) -> dict:
-    return {"model": self.model, "dimensions": self.dimensions}
-
-
-class Embedder:
-    cache: CacheService | None
-
-    def __init__(self, model: str = "text-embedding-3-large", dimensions: int = 1536):
-        self.cache = CacheService(MemoryStore(max_entries=512))
-        self.model = model
-        self.dimensions = dimensions
-
-    @cached(
-        policy=CachePolicy(
-            ttl=timedelta(hours=6),
-            stale=timedelta(minutes=30),
-            refresh_in_background=True,
-        ),
-        config=_embedder_config,
-    )
-    async def embed(self, text: str) -> dict:
-        return await call_embedding_api(text)
-```
-
-- **Inputs** are auto-captured from the function signature. No duplicate parameter lists.
-- **`config=`** explicitly declares which instance state affects the cache key. No hidden method lookups.
-  Without it, two instances of the same class produce **identical** keys — see [Two instances, one cache](docs/design.md#two-instances-one-cache-why-config-is-load-bearing).
-- **`version=`** defaults to `"v1"` and lets you invalidate all cached values when the implementation changes.
-- **`policy=`** defaults to `CachePolicy()` when you do not need TTL or stale behavior.
 
 ## Sharing config across methods
 
