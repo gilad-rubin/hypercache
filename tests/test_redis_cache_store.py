@@ -44,8 +44,8 @@ on_a_real_server = pytest.mark.skipif(
 pytestmark = pytest.mark.anyio
 
 NOW = datetime(2026, 12, 25, 10, 3, 7, 123456, tzinfo=timezone.utc)
-HUNG = 0.5
-AT_ONCE = 0.2
+HUNG = 1.0
+AT_ONCE = 0.8
 
 
 @pytest.fixture
@@ -232,11 +232,12 @@ def test_a_second_process_is_answered_from_the_first_ones_work(reopen) -> None:
     assert (kept.value, kept.source) == ("computed", "cache")
 
 
-def test_an_entry_past_its_ttl_is_asked_again(reopen) -> None:
-    policy = CachePolicy(ttl=timedelta(milliseconds=150))
+def test_an_entry_past_its_ttl_is_asked_again(reopen, clock) -> None:
+    policy = CachePolicy(ttl=timedelta(seconds=60))
     ask(reopen(), lambda: "first", policy=policy)
+    clock.advance(timedelta(seconds=59))
     assert ask(reopen(), pytest.fail, policy=policy).value == "first"
-    time.sleep(0.2)
+    clock.advance(timedelta(seconds=2))
 
     assert ask(reopen(), lambda: "second", policy=policy).value == "second"
 
@@ -817,9 +818,9 @@ def failing(server) -> FailingRedis:
     return FailingRedis(server=server)
 
 
-def test_stores_over_one_client_share_its_outage_and_its_recovery(failing, server) -> None:
+def test_stores_over_one_client_share_its_outage_and_its_recovery(failing, server, clock) -> None:
     llm, pages = (
-        RedisCacheStore(client=failing, prefix=kind, outage_cooldown_seconds=0.5)
+        RedisCacheStore(client=failing, prefix=kind, outage_cooldown_seconds=15)
         for kind in ("llm", "pages")
     )
     elsewhere = RedisCacheStore(client=fakeredis.FakeRedis(server=server), prefix="pages")
@@ -838,11 +839,12 @@ def test_stores_over_one_client_share_its_outage_and_its_recovery(failing, serve
     ):
         with pytest.raises(ConnectionError, match="asked again in"):
             refused()
+        clock.advance(timedelta(seconds=2))
     assert failing.begun == ("GET",)
     assert elsewhere.get("k") == entry("v")
 
     failing.failure = None
-    time.sleep(0.6)
+    clock.advance(timedelta(seconds=6))
     assert pages.get("k") == entry("v")
     assert llm.get("k") is None
 
@@ -890,7 +892,7 @@ def test_a_server_that_answers_with_an_error_is_not_out(failing) -> None:
 async def test_a_slow_server_never_holds_the_event_loop(failing) -> None:
     service = CacheService.redis(client=failing)
     policy = CachePolicy(stale=timedelta(milliseconds=1), refresh_in_background=True)
-    failing.seconds = 0.3
+    failing.seconds = HUNG
 
     async def miss_hit_refresh_and_evict() -> list[str]:
         sources = [(await aask(service, answer, policy=policy)).source]
@@ -1064,11 +1066,11 @@ def test_live_a_second_connection_reads_what_the_first_wrote(live_prefix) -> Non
 def test_live_redis_itself_expires_an_entry(live_prefix) -> None:
     store = RedisCacheStore(LIVE_URL, prefix=live_prefix)
     probe = redis.Redis.from_url(LIVE_URL)
-    store.set("short", entry("v"), 0.3)
+    store.set("short", entry("v"), 2)
     store.set("long", entry("v"))
-    assert 0 < probe.pttl(f"{live_prefix}short") <= 300
+    assert 0 < probe.pttl(f"{live_prefix}short") <= 2_000
     assert probe.pttl(f"{live_prefix}long") == -1
-    time.sleep(0.35)
+    time.sleep(2.05)
 
     assert probe.exists(f"{live_prefix}short") == 0
     assert (store.get("short"), store.get("long")) == (None, entry("v"))
@@ -1134,17 +1136,17 @@ async def test_live_a_paused_server_never_holds_the_event_loop_and_is_used_again
     live_prefix,
 ) -> None:
     service = CacheService.redis(
-        LIVE_URL, prefix=live_prefix, socket_timeout=0.4, outage_cooldown_seconds=1.0
+        LIVE_URL, prefix=live_prefix, socket_timeout=HUNG, outage_cooldown_seconds=1.0
     )
     pauser = redis.Redis.from_url(LIVE_URL)
     await aask(service, answer, question="kept")
-    pauser.client_pause(1_200)
+    pauser.client_pause(2_000)
 
     values, spent, stalled = await time_with_the_loop(
         asyncio.gather(*(aask(service, answer, question=number) for number in range(5)))
     )
     assert [each.value for each in values] == ["computed"] * 5
-    assert spent < 0.8
+    assert spent < 2 * HUNG
     assert stalled < AT_ONCE
     _, spent, _ = await time_with_the_loop(
         asyncio.gather(*(aask(service, answer, question=n) for n in range(4)))

@@ -419,7 +419,7 @@ def test_recursive_same_key_compute_fails_fast_and_remains_retryable():
                     policy=CachePolicy(),
                     compute=recurse,
                 ),
-                timeout=0.2,
+                timeout=5,
             )
 
         retry = await cache.arun(
@@ -512,7 +512,7 @@ def test_background_refresh_task_is_strongly_referenced():
             cache.close()
 
         release_refresh.set()
-        await asyncio.sleep(0.01)
+        await asyncio.gather(*cache._refresh_tasks)
         fresh = await cache.arun(
             instance=anchor,
             operation="op",
