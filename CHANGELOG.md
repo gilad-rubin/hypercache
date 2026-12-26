@@ -9,7 +9,8 @@
 
 ### Fixed
 
-- Two arguments no longer share a key, and so an answer, when they differ only in what a Pydantic dump leaves out (a field of a subclass, the class itself, an `exclude=True` field, a masked value) or are two classes of named tuple.
+- Two arguments no longer share a key, and so an answer, when they differ only in what a Pydantic dump leaves out (a field of a subclass, the class itself, an `exclude=True` field, a string or other supported value its serializer masks) or are two classes of named tuple. A value of an unsupported type, such as `SecretStr`, is still told apart only by what its field's serializer writes.
+- A child process forked after an async cached call no longer hangs on its own first one, nor on a computation, refresh or eviction that a thread of its parent was at.
 - A structured entry gives back every model, dataclass and named tuple in its own class; a subclass came back as the class its field declares, without its own fields, and a named tuple as a tuple. A value that cannot be given back is returned to the caller and not cached. Entries already kept stay as they are, so raise that method's `version` if it returns such a value.
 - One unreadable disk entry no longer stops `delete_expired()`, `delete_matching()` and `Method.clear()`: it is logged and evicted, as in Redis.
 - An async cached call no longer holds the event loop, for up to 60 seconds, while another program holds a disk cache's database.

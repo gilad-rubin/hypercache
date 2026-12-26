@@ -158,8 +158,9 @@ A Pydantic model is keyed by every field it holds, in the class it holds it in, 
 leaves out: a field only a subclass has, a field with `exclude=True`, a value its serializer masks. To
 keep one of these out of the key, such as a trace id, shape the call with `inputs=`. Private
 attributes are not part of the key. A model whose dump already tells all of this keeps the key it
-had; any other cold-misses once after this change. A value of an unsupported type is keyed by
-what its field's serializer writes, and raises `TypeError` when the dump leaves it out.
+had; any other cold-misses once after this change. A value of an unsupported type, such as
+`SecretStr`, is keyed only by what its field's serializer writes, so two that it masks alike share a
+key; where the dump leaves such a value out, the call raises `TypeError`.
 
 Mappings and non-JSON-native types use tagged shapes, so equal-looking values of different types key
 differently and user mappings cannot imitate internal type tags. Anything else raises `TypeError` at call time — shape it explicitly with

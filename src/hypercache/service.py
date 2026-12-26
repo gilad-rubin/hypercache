@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import threading
 from collections.abc import Awaitable, Callable, Iterator, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -12,6 +13,7 @@ from datetime import timedelta
 from functools import partial
 from pathlib import Path
 from typing import Any, TypeVar
+from weakref import WeakSet
 
 from .keys import build_key, instance_name, make_key
 from .observer import CacheTelemetry, _emit
@@ -30,7 +32,14 @@ T = TypeVar("T")
 _active_flight_keys: ContextVar[frozenset[str]] = ContextVar(
     "hypercache_active_flight_keys", default=frozenset()
 )
-_store_threads = ThreadPoolExecutor(thread_name_prefix="hypercache-store")
+
+
+def _start_store_threads() -> ThreadPoolExecutor:
+    return ThreadPoolExecutor(thread_name_prefix="hypercache-store")
+
+
+_store_threads = _start_store_threads()
+_services: WeakSet[CacheService] = WeakSet()
 
 
 @dataclass(frozen=True)
@@ -73,6 +82,19 @@ class CacheService:
         self._evictions: dict[str, _Eviction] = {}
         self._eviction_lock = threading.Lock()
         self._closed = False
+        _services.add(self)
+
+    def _forget_other_threads(self) -> None:
+        """In a forked child: let go of work that only the parent's other threads can finish.
+
+        A computation of the forking thread's own stays, so asking for it again is still refused."""
+        self._refresh_lock = threading.Lock()
+        self._flight_lock = threading.Lock()
+        self._eviction_lock = threading.Lock()
+        self._refreshing = set()
+        own = _active_flight_keys.get()
+        self._flights = {key: flight for key, flight in self._flights.items() if key in own}
+        self._evictions = {key: _Eviction() for key in self._evictions}
 
     @classmethod
     def memory(cls, *, max_entries: int = 1024) -> CacheService:
@@ -966,3 +988,14 @@ def _is_on_event_loop() -> bool:
 def _consume_future_exception(future: asyncio.Future[CacheResult]) -> None:
     if not future.cancelled():
         future.exception()
+
+
+def _forget_the_parents_threads() -> None:
+    global _store_threads
+    _store_threads = _start_store_threads()
+    for service in list(_services):
+        service._forget_other_threads()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_forget_the_parents_threads)
