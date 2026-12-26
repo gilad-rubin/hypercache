@@ -12,7 +12,7 @@ All arguments are keyword-only (note the leading `*`):
     version: str = "v1",                # key namespace; bump to invalidate
     policy: CachePolicy = CachePolicy(),  # TTL, stale window, None handling
     operation: str | None = None,       # defaults to function name
-    cache: str = "cache",               # attribute name for CacheService on self (declared on the class)
+    cache: str | Callable = "cache",    # attribute holding the CacheService (declared on the class), or a function from self to it
     cache_attr: str | None = None,      # legacy alias for cache; pass at most one
     config: Callable | None = None,     # instance state for key (takes self, returns dict)
     inputs: Callable | None = None,     # override input capture (takes self + args)
@@ -27,7 +27,7 @@ Because the signature is keyword-only, `@cached("v1", CachePolicy())` raises `Ty
 
 Validation happens at decoration (import) time, not first call:
 
-- The owning class must declare the cache attribute (`cache: CacheService | None`), or decoration raises `TypeError`.
+- The owning class must declare the cache attribute (`cache: CacheService | None`), or defining the class raises `TypeError` (on Python 3.9 to 3.11, a `RuntimeError` caused by it). A function passed as `cache=` is not checked.
 - Every name in `exclude=` must exist in the method's signature (checked only when `inputs=` is not supplied).
 - `@cached` supports instance methods only. Plain functions and `@staticmethod`/`@classmethod` descriptors visible to `@cached` are rejected at decoration time. If an outer decorator hides that shape until binding (for example, `@staticmethod` placed above `@cached`), the first call raises a clear `TypeError`.
 - `structured=True` is mutually exclusive with `serialize=` and `deserialize=`.
@@ -130,8 +130,8 @@ optional explicit `now=` value. Its compatibility `metadata` property returns
 
 ```text
 CachePolicy(
-    ttl: timedelta | None = None,       # time to live
-    stale: timedelta | None = None,     # stale window (must be < ttl)
+    ttl: timedelta | float | None = None,    # time to live; a number is seconds
+    stale: timedelta | float | None = None,  # stale window (must be < ttl)
     cache_none: bool = False,           # whether to cache None results
     refresh_in_background: bool = False,  # refresh stale values in background
 )
@@ -186,8 +186,7 @@ Inputs and `config=` values are normalized to JSON-safe shapes before hashing. S
 A Pydantic model is keyed by every field it holds, in the class it holds it in, whatever its own dump
 leaves out: a field only a subclass has, a field with `exclude=True`, a value its serializer masks. To
 keep one of these out of the key, such as a trace id, shape the call with `inputs=`. Private
-attributes are not part of the key. A model whose dump already tells all of this keeps the key it
-had; any other cold-misses once after this change. A value of an unsupported type, such as
+attributes are not part of the key. A value of an unsupported type, such as
 `SecretStr`, is keyed only by what its field's serializer writes, so two that it masks alike share a
 key; where the dump leaves such a value out, the call raises `TypeError`.
 
@@ -212,7 +211,7 @@ def parse(self, document_id: str) -> list[Invoice]: ...
 
 The public `serialize_structured_value` / `deserialize_structured_value` functions remain
 available for direct `CacheService.run` use and custom integrations. The codec stores a
-self-describing JSON-safe envelope (`{"__hypercache__": "structured:v1", "type": "module:QualName", "data": {...}}`), so a fresh process rebuilds the original type without registering anything. Nested and root containers, models, named tuples, `Optional`/`Union` fields, enums, tuples, sets, frozensets, `bytes`, `Path`, `datetime`/`date`/`time`, `Decimal`, and `UUID` fields round-trip.
+self-describing JSON-safe envelope (`{"__hypercache__": "structured:v1", "kind": "dataclass", "type": "module:QualName", "data": {...}}`), so a fresh process rebuilds the original type without registering anything. Nested and root containers, models, named tuples, `Optional`/`Union` fields, enums, tuples, sets, frozensets, `bytes`, `Path`, `datetime`/`date`/`time`, `Decimal`, and `UUID` fields round-trip.
 
 A Pydantic model comes back with the value of every field, whatever its aliases, and with the same
 fields unset, so `model_dump(exclude_unset=True)` says the same before and after, at any depth. Its

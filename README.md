@@ -133,6 +133,8 @@ instead of running the expensive function itself. A miss followed by a hit on th
 key looks like this:
 
 ```python
+from __future__ import annotations
+
 from datetime import timedelta
 from hypercache import CachePolicy, CacheService, MemoryStore, cached, observe_cache
 
@@ -285,6 +287,8 @@ mode handles nested root containers such as `list[Invoice]`.
 restarted process actually sees:
 
 ```python
+from __future__ import annotations
+
 import tempfile
 from pathlib import Path
 
