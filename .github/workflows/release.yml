@@ -19,82 +19,90 @@ on:
         type: boolean
 
 permissions:
-  contents: write
+  contents: read
+
+# A release stopped halfway could leave a package without its tag, so a second one waits.
+concurrency:
+  group: release
+  cancel-in-progress: false
 
 jobs:
   validate-inputs:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     outputs:
       version: ${{ steps.validate.outputs.version }}
     steps:
-      - name: Validate version format
+      - uses: actions/checkout@v5
+
+      - name: Validate version format and that it is new
         id: validate
+        env:
+          VERSION: ${{ inputs.version }}
         run: |
-          VERSION="${{ inputs.version }}"
           if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9]+(\.[a-zA-Z0-9]+)*)?(\+[a-zA-Z0-9]+(\.[a-zA-Z0-9]+)*)?$ ]]; then
             echo "Invalid semantic version: $VERSION"
             exit 1
           fi
+          if [ -n "$(git ls-remote --tags origin "refs/tags/v$VERSION")" ]; then
+            echo "Tag v$VERSION exists; a released version is never replaced."
+            exit 1
+          fi
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
 
-  release:
+  test:
     needs: validate-inputs
-    runs-on: ubuntu-latest
+    uses: ./.github/workflows/ci.yml
+
+  release:
+    needs: [validate-inputs, test]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write # push the version commit and its tag, and create the GitHub release
+      id-token: write # PyPI trusted publishing
+    env:
+      VERSION: ${{ needs.validate-inputs.outputs.version }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v5
         with:
           fetch-depth: 0
-          token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Setup UV
         uses: astral-sh/setup-uv@v7.6.0
         with:
           python-version: "3.12"
+          enable-cache: true
 
-      - name: Install project dependencies
-        run: uv sync --group dev
-
-      - name: Update version and create commit
-        env:
-          VERSION: ${{ needs.validate-inputs.outputs.version }}
+      - name: Commit and tag the version here, without pushing
         run: |
-          sed -i -E "0,/^version = \".*\"/s//version = \"$VERSION\"/" pyproject.toml
+          uv version --no-sync "$VERSION"
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add pyproject.toml
-          git commit -m "chore: bump version to v$VERSION" || true
-          CURRENT_BRANCH=$(git rev-parse --abbrev-ref HEAD)
-          git push origin "$CURRENT_BRANCH"
-
-      - name: Create and push tag
-        env:
-          VERSION: ${{ needs.validate-inputs.outputs.version }}
-        run: |
-          TAG="v$VERSION"
-          git tag -d "$TAG" 2>/dev/null || true
-          git push origin ":refs/tags/$TAG" 2>/dev/null || true
-          git tag -a "$TAG" -m "Release $TAG"
-          git push origin "$TAG"
+          git add pyproject.toml uv.lock
+          git diff --cached --quiet || git commit -m "chore: bump version to v$VERSION"
+          git tag -a "v$VERSION" -m "Release v$VERSION"
 
       - name: Build package
-        run: |
-          rm -rf dist/ build/ *.egg-info/
-          uv build
-          test -f dist/*.whl
-          test -f dist/*.tar.gz
+        run: uv build --clear
 
       - name: Verify package
         run: |
-          uv run twine check dist/*
+          uv run --locked --group dev twine check --strict dist/*
+          for package in dist/*.whl dist/*.tar.gz; do
+            uv run --isolated --no-project --with "$package" python -c "import hypercache"
+          done
 
+      - name: Check that the commit and the tag can be pushed
+        run: git push --dry-run --atomic origin "HEAD:$GITHUB_REF" "refs/tags/v$VERSION"
+
+      # PyPI knows this repository and workflow as a trusted publisher, so there is no token to
+      # keep. A file already there is skipped if it is the same one, and refused if it is not.
       - name: Publish to PyPI
         if: ${{ inputs.publish_to_pypi }}
-        env:
-          TWINE_USERNAME: __token__
-          TWINE_PASSWORD: ${{ secrets.PYPI_API_TOKEN }}
-        run: |
-          uv run twine upload dist/* --skip-existing
+        run: uv publish --trusted-publishing always --check-url https://pypi.org/simple/hypercache/
+
+      - name: Push the version commit and its tag together
+        run: git push --atomic origin "HEAD:$GITHUB_REF" "refs/tags/v$VERSION"
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2.6.1

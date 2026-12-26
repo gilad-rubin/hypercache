@@ -21,6 +21,7 @@
 ### Changed
 
 - `CacheService.delete()` and a cached method's `invalidate()` log a store's failure instead of raising it, so cleaning up after an error cannot hide that error.
+- A release tests, builds, checks and uploads the package before it pushes the version commit and tag, refuses a version whose tag exists, and uploads through PyPI trusted publishing instead of a stored token.
 - A Pydantic model argument that holds a nested model, or a value its dump leaves out, has a new key, and so has a named tuple: such entries cold-miss once. Every other key is unchanged.
 - An argument whose `exclude=True` field holds an unsupported type now raises `TypeError`, as any other unsupported value does; shape the call with `inputs=`.
 - A store's flag for being asked off the event loop is `waits_on_io`; `waits_on_network` still works. On an event loop, `CacheService.delete()` and `invalidate()` now return at once with a disk store too.
