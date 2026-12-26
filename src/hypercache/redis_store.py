@@ -92,7 +92,7 @@ class RedisCacheStore:
     The connection opens on the first read or write, never at construction, as in `DiskCacheStore`.
     """
 
-    waits_on_network = True
+    waits_on_io = True
 
     def __init__(
         self,

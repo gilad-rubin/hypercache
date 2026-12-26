@@ -52,7 +52,7 @@ If the value the method returns fails to serialize, the computed value is still 
 ```python
 cache = CacheService(store)          # from any CacheStore
 cache = CacheService.memory()        # convenience: in-memory
-cache = CacheService.disk(path)      # convenience: disk-backed
+cache = CacheService.disk(path)      # convenience: disk-backed, 1 GiB (max_size_bytes=)
 ```
 
 ### Methods
@@ -148,11 +148,18 @@ Inputs and `config=` values are normalized to JSON-safe shapes before hashing. S
 
 - `str`, `int`, `float`, `bool`, `None`
 - `dict` and other mappings (all mappings use a tagged pair encoding, so `{1: x}` and `{"1": x}` key differently), `list`, `tuple`, `set`, `frozenset`
-- dataclasses and Pydantic models, including their concrete type identity
+- dataclasses, named tuples and Pydantic models, including their concrete type identity
 - `datetime` / `date` / `time`, `Decimal`, `UUID`, and `Path`
 - `Enum` members, including their concrete enum type
 - `bytes` (keyed by SHA-256 digest and size, not content)
 - classes (as `module.QualName`; Pydantic model classes also include their JSON schema)
+
+A Pydantic model is keyed by every field it holds, in the class it holds it in, whatever its own dump
+leaves out: a field only a subclass has, a field with `exclude=True`, a value its serializer masks. To
+keep one of these out of the key, such as a trace id, shape the call with `inputs=`. Private
+attributes are not part of the key. A model whose dump already tells all of this keeps the key it
+had; any other cold-misses once after this change. A value of an unsupported type is keyed by
+what its field's serializer writes, and raises `TypeError` when the dump leaves it out.
 
 Mappings and non-JSON-native types use tagged shapes, so equal-looking values of different types key
 differently and user mappings cannot imitate internal type tags. Anything else raises `TypeError` at call time — shape it explicitly with
@@ -175,7 +182,7 @@ def parse(self, document_id: str) -> list[Invoice]: ...
 
 The public `serialize_structured_value` / `deserialize_structured_value` functions remain
 available for direct `CacheService.run` use and custom integrations. The codec stores a
-self-describing JSON-safe envelope (`{"__hypercache__": "structured:v1", "type": "module:QualName", "data": {...}}`), so a fresh process rebuilds the original type without registering anything. Nested and root containers, models, `Optional`/`Union` fields, enums, tuples, sets, frozensets, `bytes`, `Path`, `datetime`/`date`/`time`, `Decimal`, and `UUID` fields round-trip.
+self-describing JSON-safe envelope (`{"__hypercache__": "structured:v1", "type": "module:QualName", "data": {...}}`), so a fresh process rebuilds the original type without registering anything. Nested and root containers, models, named tuples, `Optional`/`Union` fields, enums, tuples, sets, frozensets, `bytes`, `Path`, `datetime`/`date`/`time`, `Decimal`, and `UUID` fields round-trip.
 
 A Pydantic model comes back with the value of every field, whatever its aliases, and with the same
 fields unset, so `model_dump(exclude_unset=True)` says the same before and after, at any depth. Its
@@ -183,12 +190,15 @@ fields are read by alias or name. The envelope gains `by_name` only for a model 
 mix up (true: by the fields' own names alone; false: in the model's default way), and `unset` only
 when a field was left unset. Constraints:
 
-- A model is dumped and read back once as it is saved, to find the names that give it back. A field
-  its own dump leaves out (`exclude=True`) comes back as its default.
+- A model is dumped and read back as it is saved, to find the form that gives it back. A field its
+  own dump leaves out (`exclude=True`) is never written and comes back as its default, a field its
+  serializer rewrites comes back as written, and private attributes come back as their defaults.
+- Every model, dataclass and named tuple comes back in its own class, also where a field declares its
+  base class, a union or `Any`. A value that no form gives back raises `TypeError` as it is saved:
+  the caller gets it, it is not cached, and the error is logged.
+- A subclass of a built-in container or scalar, such as `defaultdict`, comes back as the built-in.
 - An entry from an earlier version does not say how to read it. Where one field's alias is another
   field's name, a field can come back with the other's value: raise that method's `version`.
-- A union comes back as another of its classes when nothing in their dumps tells them apart: give
-  them a discriminator.
 - Before Pydantic 2.11, a field with an alias comes back only in a model, and only when it is
   written and read by the same alias (`alias=`, `alias_generator=`).
 - The type must be importable (`module:QualName`) — locally defined classes raise at serialize time.
@@ -211,7 +221,11 @@ new code:
 All stores implement the `CacheStore` protocol (`get`, `set`, `delete`, `clear`, `items`, `close`):
 
 - `MemoryStore(max_entries=1024)` — in-memory LRU, thread-safe. Ignores TTL on write; expired entries are dropped on read or via `delete_expired()`, and `max_entries` bounds memory either way.
-- `DiskCacheStore(cache_dir)` — disk-backed via `diskcache`, safe across threads and processes. The directory and its database are created on the first read or write, so constructing a store (as rendering a configuration form does for every component it describes) leaves no cache files behind.
+- `DiskCacheStore(cache_dir, max_size_bytes=1024**3)` — disk-backed via `diskcache`, safe across threads and processes. Past `max_size_bytes` each write drops the oldest entries, with one warning at 90% of it; `None` sets no limit. The limit is kept in the folder, and the last program to open it sets it. An entry that cannot be read is logged, evicted and treated as missing. The directory and its database are created on the first read or write, so constructing a store (as rendering a configuration form does for every component it describes) leaves no cache files behind.
+
+A store whose calls wait on a disk or a network says so with `waits_on_io = True` on its class, and
+`arun` then calls it from hypercache's own threads, never on the event loop. `DiskCacheStore` and
+`RedisCacheStore` do. The flag's first name, `waits_on_network`, still works.
 
 ## Telemetry
 

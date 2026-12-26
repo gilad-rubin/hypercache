@@ -51,13 +51,11 @@ def deserialize_structured_value(value: Any) -> Any:
 def _to_plain_data(value: Any) -> Any:
     kind = _structured_kind(type(value))
     if kind is not None:
-        dump_options, reading = _find_reading(value) if _tracks_unset(value) else ({}, {})
         return {
             MARKER: STRUCTURED_V1,
             "kind": kind,
             "type": _type_path(type(value)),
-            "data": _plain_fields(value, dump_options),
-            **reading,
+            **(_plain_model(value) if _tracks_unset(value) else {"data": _plain_fields(value)}),
         }
     if isinstance(value, bytes):
         return {
@@ -104,10 +102,12 @@ def _to_plain_data(value: Any) -> Any:
     raise TypeError(f"Unsupported structured value {type(value)!r}")
 
 
-def _plain_fields(value: Any, dump_options: dict[str, Any]) -> dict[str, Any]:
+def _plain_fields(value: Any) -> Any:
     if _is_pydantic_instance(value):
-        data = value.model_dump(mode="python", **dump_options)
-        return {str(key): _to_plain_data(item) for key, item in data.items()}
+        return _plain_items(value.model_dump(mode="python"))
+
+    if _is_namedtuple_type(type(value)):
+        return [_to_plain_data(item) for item in value]
 
     if is_dataclass(value):
         return {field.name: _to_plain_data(getattr(value, field.name)) for field in fields(value)}
@@ -115,16 +115,20 @@ def _plain_fields(value: Any, dump_options: dict[str, Any]) -> dict[str, Any]:
     raise TypeError(f"Unsupported structured value {type(value)!r}")
 
 
+def _plain_items(items: Mapping[Any, Any]) -> dict[str, Any]:
+    return {str(key): _to_plain_data(item) for key, item in items.items()}
+
+
 def _tracks_unset(value: Any) -> bool:
     return hasattr(type(value), "model_fields_set")
 
 
-def _find_reading(value: Any) -> tuple[dict[str, Any], dict[str, Any]]:
-    """The first dump of a model that reads back whole, and how to read it.
+def _plain_model(value: Any) -> dict[str, Any]:
+    """The first form of a model that reads back whole, and how to read it.
 
     By default Pydantic writes a field's name and reads its alias, so an aliased field is lost.
-    A dump that a union reads as another of its classes is kept only when no other does better."""
-    in_another_class = None
+    It also writes a field as the class the field declares, so when no dump gives back every class,
+    each field is kept as a value of its own."""
     for dump_options, reading in (
         ({}, {}),
         (_BY_NAME, {"by_name": True}),
@@ -133,42 +137,68 @@ def _find_reading(value: Any) -> tuple[dict[str, Any], dict[str, Any]]:
     ):
         try:
             data = value.model_dump(mode="python", **dump_options)
-            rebuilt = _validate_pydantic(type(value), data, **reading)
-            unset = _list_unset(value, rebuilt, set())
-            found = rebuilt.model_dump(mode="python", exclude_unset=True, **_BY_NAME)
-            finds_each = found == value.model_dump(mode="python", **_BY_NAME)
-            keeps_classes = _keeps_classes(value, rebuilt, set())
+            marks = _check_reading(value, data, reading)
         except Exception:
             continue
-        if finds_each:
-            marks = {"unset": _to_plain_data(unset)} if unset else {}
-            reads_back = dump_options, {**reading, **marks}
-            if keeps_classes:
-                return reads_back
-            in_another_class = in_another_class or reads_back
-    return in_another_class or ({}, {"by_name": False})
+        return {"data": _plain_items(data), **reading, **marks}
+
+    data, reading = _plain_items(_index_held(value)), {"by_name": True}
+    try:
+        marks = _check_reading(value, _from_plain_data(data), reading, has_marks=True)
+    except Exception as error:
+        raise TypeError(
+            f"{type(value)!r} does not read back as it was from the fields its dump keeps"
+        ) from error
+    return {"data": data, **reading, **marks}
+
+
+def _check_reading(
+    value: Any, data: Any, reading: dict[str, Any], *, has_marks: bool = False
+) -> dict[str, Any]:
+    """How to mark the fields `value` left unset; raises if `data` reads as another value.
+
+    A field left unset was not read from `data`, unless what it holds `has_marks` of its own."""
+    rebuilt = _validate_pydantic(type(value), data, **reading)
+    unset = _list_unset(value, rebuilt, set())
+    if has_marks and not data.keys() <= rebuilt.model_fields_set:
+        raise ValueError("A field is not read by its name")
+    if _dump_by_name(rebuilt, exclude_unset=not has_marks) != _dump_by_name(value):
+        raise ValueError("A field reads back with another value")
+    if not _keeps_classes(value, rebuilt, set()):
+        raise ValueError("A field reads back in another class")
+    return {"unset": _to_plain_data(unset)} if unset else {}
+
+
+def _dump_by_name(value: Any, *, exclude_unset: bool = False) -> Any:
+    """Asks Pydantic itself, since a class's own `model_dump` may take no options."""
+    return type(value).__pydantic_serializer__.to_python(
+        value, mode="python", exclude_unset=exclude_unset, **_BY_NAME
+    )
 
 
 def _keeps_classes(value: Any, rebuilt: Any, seen: set[int]) -> bool:
-    """Whether `rebuilt` holds a model or dataclass of the same class wherever `value` holds one."""
+    """Whether `rebuilt` holds a value of the same structured class wherever `value` holds one."""
     if id(rebuilt) in seen:
         return True
     seen.add(id(rebuilt))
     classes = type(value), type(rebuilt)
     if classes[0] is not classes[1] and any(map(_structured_kind, classes)):
         return False
-    items = _index_held(value)
+    items, read = _index_held(value), _index_held(rebuilt)
+    held = [(items.get(place), item) for place, item in read.items()]
+    if isinstance(value, Mapping):
+        held += zip(items, read)
     return all(
-        _keeps_classes(items.get(place), item, seen)
-        for place, item in _index_held(rebuilt).items()
-        if not isinstance(item, _PLAIN_TYPES)
+        _keeps_classes(item, item_read, seen)
+        for item, item_read in held
+        if not (isinstance(item, _PLAIN_TYPES) and isinstance(item_read, _PLAIN_TYPES))
     )
 
 
 def _list_unset(value: Any, rebuilt: Any, seen: set[int]) -> list[Any]:
     """The fields only `rebuilt` has set: [its own, [[place it holds a value, that value's], ...]].
 
-    Raises ValueError where an extra field is read as a declared one, or hides one."""
+    Raises ValueError where an extra field is read as a declared one, or hides one that is lost."""
     if id(rebuilt) in seen:
         return []
     seen.add(id(rebuilt))
@@ -176,7 +206,10 @@ def _list_unset(value: Any, rebuilt: Any, seen: set[int]) -> list[Any]:
     items, read = _index_held(value), _index_held(rebuilt)
     if _tracks_unset(value) and _tracks_unset(rebuilt):
         extra = (value.model_extra or {}).keys()
-        if extra != (rebuilt.model_extra or {}).keys() or extra & type(value).model_fields.keys():
+        hidden = extra & type(value).model_fields.keys()
+        if extra != (rebuilt.model_extra or {}).keys() or any(
+            vars(value).get(name) != vars(rebuilt).get(name) for name in hidden
+        ):
             raise ValueError("An extra field is read as a declared one, or hides one")
         names = sorted(rebuilt.model_fields_set - value.model_fields_set)
         read = {name: item for name, item in read.items() if name in rebuilt.model_fields_set}
@@ -200,9 +233,16 @@ def _mark_unset(rebuilt: Any, unset: list[Any]) -> None:
 
 
 def _index_held(value: Any) -> Mapping[Any, Any]:
-    """What a model, dataclass, mapping or sequence holds, by field name, key or position."""
+    """What a model, dataclass, mapping or sequence holds, by field name, key or position.
+
+    A field that a model's dump always leaves out is left out here too."""
     if _tracks_unset(value):
-        return {**vars(value), **(value.model_extra or {})}
+        kept = {
+            name: vars(value)[name]
+            for name, field in type(value).model_fields.items()
+            if name in vars(value) and not _is_left_out(field, vars(value)[name])
+        }
+        return {**kept, **(value.model_extra or {})}
     if isinstance(value, (list, tuple)):
         return dict(enumerate(value))
     if is_dataclass(type(value)):
@@ -210,11 +250,18 @@ def _index_held(value: Any) -> Mapping[Any, Any]:
     return value if isinstance(value, Mapping) else {}
 
 
+def _is_left_out(field: Any, item: Any) -> bool:
+    exclude_if = getattr(field, "exclude_if", None)
+    return field.exclude is True or (exclude_if is not None and exclude_if(item))
+
+
 def _from_plain_data(value: Any, *, expected_type: Any | None = None) -> Any:
     if isinstance(value, Mapping) and MARKER in value:
         marker = value[MARKER]
         if marker == STRUCTURED_V1:
             nested_type = _load_type(value["type"], _structured_kind)
+            if _is_namedtuple_type(nested_type):
+                return nested_type._make(_from_plain_data(item) for item in value["data"])
             if not _is_pydantic_type(nested_type):
                 return _from_plain_data(value["data"], expected_type=nested_type)
             data = _from_plain_data(value["data"])
@@ -385,11 +432,17 @@ def _structured_kind(value_type: type[Any]) -> str | None:
         return "pydantic"
     if is_dataclass(value_type):
         return "dataclass"
+    if _is_namedtuple_type(value_type):
+        return "namedtuple"
     return None
 
 
 def _is_enum_type(value_type: type[Any]) -> bool:
     return issubclass(value_type, Enum)
+
+
+def _is_namedtuple_type(value_type: type[Any]) -> bool:
+    return issubclass(value_type, tuple) and hasattr(value_type, "_fields")
 
 
 def _is_pydantic_instance(value: Any) -> bool:
@@ -422,15 +475,24 @@ def _type_path(value_type: type[Any]) -> str:
         raise TypeError(
             f"{value_type!r} is not importable. Structured cache values must use top-level classes."
         )
-    return f"{value_type.__module__}:{value_type.__qualname__}"
+    type_path = f"{value_type.__module__}:{value_type.__qualname__}"
+    found = _find_type(type_path)
+    if getattr(found, "__qualname__", None) != value_type.__qualname__:
+        raise TypeError(f"{value_type!r} is not importable as {type_path!r}")
+    return type_path
 
 
 def _load_type(type_path: str, is_expected: Callable[[type[Any]], object]) -> type[Any]:
     """The class a kept value names, chosen by whoever wrote it, if it is of the marker's kind."""
+    value = _find_type(type_path)
+    if not isinstance(value, type) or not is_expected(value):
+        raise TypeError(f"{type_path!r} cannot be rebuilt from a cache entry of this kind")
+    return value
+
+
+def _find_type(type_path: str) -> Any:
     module_name, qualname = type_path.split(":", 1)
     value: Any = import_module(module_name)
     for part in qualname.split("."):
-        value = getattr(value, part)
-    if not isinstance(value, type) or not is_expected(value):
-        raise TypeError(f"{type_path!r} cannot be rebuilt from a cache entry of this kind")
+        value = getattr(value, part, None)
     return value

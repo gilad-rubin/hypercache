@@ -60,7 +60,7 @@ for case in eval_cases:  # 30 cases
     score(case, answer)
 ```
 
-Because the store is on disk, the cache survives process restarts: the first run computes all 60 calls, and re-running the same script costs nothing.
+Because the store is on disk, the cache survives process restarts: the first run computes all 60 calls, and re-running the same script costs nothing. That holds while the folder is under its limit, 1 GiB by default; past it the oldest answers are dropped. For a large evaluation set pass `DiskCacheStore(path, max_size_bytes=...)`, or `None` for no limit.
 
 ## Change one parameter, recompute only what changed
 
