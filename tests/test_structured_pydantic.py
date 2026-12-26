@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from enum import Enum
 from itertools import count
 from pathlib import Path
-from typing import Any, Literal, Optional, Union
+from typing import Any, Generic, Literal, NamedTuple, Optional, TypeVar, Union
 
 import pytest
 from pydantic import (
@@ -318,6 +318,7 @@ def keep_and_read(value: Any) -> Any:
         pytest.param(StrictLimit(maxSize=7), id="extra fields forbidden"),
         pytest.param(OpenLimit(maxSize=7, colour="red"), id="extra fields kept"),
         pytest.param(OpenSize(size=7), id="an extra field with a field's name"),
+        pytest.param(OpenSize(maxSize=3, size=7), id="a field and an extra field of its name"),
         pytest.param(
             ReadUnderAnotherName(**{"maxSize": 7, "in": "lb", "text": "t"}),
             id="read and written by different names",
@@ -486,3 +487,163 @@ def test_a_cached_aliased_model_is_computed_once(tmp_path):
 
     assert (writer.calls, reader.calls) == (1, 0)
     assert second.model_dump(exclude_unset=True) == first.model_dump(exclude_unset=True)
+
+
+class Point(NamedTuple):
+    x: int
+    y: Any = 0
+
+
+@dataclass
+class Mark:
+    label: str
+
+
+@dataclass
+class DatedMark(Mark):
+    day: int
+    at: tuple = ()
+
+
+class Shape(BaseModel):
+    name: str = "shape"
+    owner: str = Field("nobody", exclude=True)
+
+
+class Circle(Shape):
+    radius: float = Field(alias="r")
+
+
+class Ring(Circle):
+    hole: Shape
+    note: Optional[str] = None
+
+
+class Drawing(BaseModel):
+    title: str = Field("untitled", alias="drawingTitle")
+    main: Optional[Shape] = None
+    others: list[Shape] = []
+    by_name: dict[str, Shape] = {}
+    mark: Optional[Mark] = None
+    anything: Any = None
+    origin: Optional[Point] = None
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        pytest.param(Drawing(drawingTitle="t", main=Circle(r=2)), id="a subclass in a field"),
+        pytest.param(Drawing(others=[Shape(), Circle(r=2)]), id="a subclass in a list"),
+        pytest.param(Drawing(by_name={"a": Circle(r=2)}), id="a subclass in a dict"),
+        pytest.param(Drawing(main=Ring(r=2, hole=Circle(r=1))), id="a subclass in a subclass"),
+        pytest.param(Drawing(mark=DatedMark("a", 1)), id="a dataclass subclass"),
+        pytest.param(Drawing(anything=[Circle(r=2)]), id="a model in a field of any type"),
+        pytest.param(HoldsATwin(fullName="n", held=TwinSize(size=7)), id="a union of twins"),
+        pytest.param(Held(StrictLimit(maxSize=7)), id="a subclass in a dataclass"),
+        pytest.param(Point(1, 2), id="a named tuple"),
+        pytest.param([Point(1, Point(2, Circle(r=2)))], id="named tuples in one another"),
+        pytest.param({Point(1, 2): "a"}, id="a named tuple as a key"),
+        pytest.param(DatedMark("a", 1, at=Point(1, 2)), id="a named tuple in a dataclass"),
+        pytest.param(Drawing(origin=Point(1, 2)), id="a named tuple in its own field"),
+        pytest.param(Drawing(anything=Point(1, 2)), id="a named tuple in a field of any type"),
+        pytest.param(Drawing(anything={Point(1, 2): 3}), id="a named tuple as a key in a field"),
+        pytest.param(Drawing(anything=(1, 2)), id="a plain tuple"),
+    ],
+)
+def test_every_value_reads_back_in_its_own_class(value):
+    assert repr(keep_and_read(value)) == repr(value)
+
+
+def test_a_subclass_reads_back_with_the_same_fields_unset():
+    ring = keep_and_read(Drawing(main=Ring(r=2, hole=Shape()))).main
+
+    assert ring.model_fields_set == {"radius", "hole"}
+    assert ring.hole.model_fields_set == set()
+
+
+class Twig(Branch):
+    leaves: int
+
+
+def test_keeping_a_subclass_leaves_the_callers_value_as_it_was():
+    tree = Branch(branchName="root", children=[Twig(branchName="twig", leaves=3)])
+
+    rebuilt = keep_and_read(tree)
+
+    assert rebuilt.children[0].leaves == 3
+    assert rebuilt.children[0].parent is rebuilt
+    assert tree.children[0].parent is tree
+
+
+def test_a_field_left_out_of_the_dump_is_never_written():
+    kept = serialize_structured_value(Drawing(main=Circle(r=2, owner="a secret")))
+
+    assert "a secret" not in json.dumps(kept)
+    assert deserialize_structured_value(kept).main.owner == "nobody"
+
+
+class NeedsWhatItLeavesOut(BaseModel):
+    name: str
+    token: str = Field(exclude=True)
+
+
+class Changes(BaseModel):
+    """Reading it back changes it."""
+
+    size: int
+
+    @model_validator(mode="after")
+    def grow(self) -> Changes:
+        self.__dict__["size"] += 1
+        return self
+
+
+Element = TypeVar("Element")
+
+
+class Page(BaseModel, Generic[Element]):
+    items: list[Element]
+
+
+class HoldsPage(BaseModel):
+    page: Page[int]
+
+
+def make_unreadable() -> dict[str, Any]:
+    class Local(NamedTuple):
+        x: int
+
+    return {
+        "a required field left out": NeedsWhatItLeavesOut(name="a", token="t"),
+        "changed by reading": Changes(size=1),
+        "a generic class made in a function": Page[str](items=["a"]),
+        "a named tuple made in a function": Local(1),
+    }
+
+
+@pytest.mark.parametrize("name", make_unreadable())
+def test_a_value_that_cannot_read_back_is_answered_and_not_kept(name, caplog):
+    value = make_unreadable()[name]
+
+    class Service:
+        cache: CacheService | None
+
+        def __init__(self) -> None:
+            self.cache = CacheService.memory()
+
+        @cached(structured=True)
+        def make(self) -> Any:
+            return value
+
+    service = Service()
+
+    assert service.make() is value
+    assert service.make() is value
+    assert list(service.cache._store.items()) == []
+    assert "NOT cached" in caplog.text
+
+
+def test_a_generic_model_inside_another_reads_back():
+    value = HoldsPage(page=Page[int](items=[1]))
+
+    assert keep_and_read(value) == value

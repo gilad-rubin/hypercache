@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import threading
 from collections.abc import Awaitable, Callable, Iterator, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -12,11 +13,18 @@ from datetime import timedelta
 from functools import partial
 from pathlib import Path
 from typing import Any, TypeVar
+from weakref import WeakSet
 
 from .keys import build_key, instance_name, make_key
 from .observer import CacheTelemetry, _emit
 from .redis_store import CacheUnavailable
-from .stores import CacheStore, DiskCacheStore, MemoryStore, RedisCacheStore
+from .stores import (
+    DEFAULT_MAX_DISK_BYTES,
+    CacheStore,
+    DiskCacheStore,
+    MemoryStore,
+    RedisCacheStore,
+)
 from .types import CacheEntry, CacheKey, CacheMode, CachePolicy, CacheResult, utc_now
 
 log = logging.getLogger(__name__)
@@ -24,7 +32,14 @@ T = TypeVar("T")
 _active_flight_keys: ContextVar[frozenset[str]] = ContextVar(
     "hypercache_active_flight_keys", default=frozenset()
 )
-_store_threads = ThreadPoolExecutor(thread_name_prefix="hypercache-store")
+
+
+def _start_store_threads() -> ThreadPoolExecutor:
+    return ThreadPoolExecutor(thread_name_prefix="hypercache-store")
+
+
+_store_threads = _start_store_threads()
+_services: WeakSet[CacheService] = WeakSet()
 
 
 @dataclass(frozen=True)
@@ -67,14 +82,29 @@ class CacheService:
         self._evictions: dict[str, _Eviction] = {}
         self._eviction_lock = threading.Lock()
         self._closed = False
+        _services.add(self)
+
+    def _forget_other_threads(self) -> None:
+        """In a forked child: let go of work that only the parent's other threads can finish.
+
+        A computation of the forking thread's own stays, so asking for it again is still refused."""
+        self._refresh_lock = threading.Lock()
+        self._flight_lock = threading.Lock()
+        self._eviction_lock = threading.Lock()
+        self._refreshing = set()
+        own = _active_flight_keys.get()
+        self._flights = {key: flight for key, flight in self._flights.items() if key in own}
+        self._evictions = {key: _Eviction() for key in self._evictions}
 
     @classmethod
     def memory(cls, *, max_entries: int = 1024) -> CacheService:
         return cls(MemoryStore(max_entries=max_entries))
 
     @classmethod
-    def disk(cls, cache_dir: Path) -> CacheService:
-        return cls(DiskCacheStore(cache_dir))
+    def disk(
+        cls, cache_dir: Path, *, max_size_bytes: int | None = DEFAULT_MAX_DISK_BYTES
+    ) -> CacheService:
+        return cls(DiskCacheStore(cache_dir, max_size_bytes=max_size_bytes))
 
     @classmethod
     def redis(cls, url: str | None = None, **options: Any) -> CacheService:
@@ -133,10 +163,10 @@ class CacheService:
     def delete(self, key: str) -> None:
         """Evict `key`. A store's failure is logged, never raised over what the caller cleans up.
 
-        On an event loop a store that waits on a network is asked from another thread, and this
-        returns at once. A later read or write of `key` here comes after the eviction.
+        On an event loop a store that waits on a disk or a network is asked from another thread,
+        and this returns at once. A later read or write of `key` here comes after the eviction.
         """
-        if self._waits_on_network() and _is_on_event_loop():
+        if self._waits_on_io() and _is_on_event_loop():
             with self._eviction_lock:
                 self._evictions.setdefault(key, _Eviction()).is_due = True
             _store_threads.submit(copy_context().run, self._settle_eviction, key)
@@ -494,16 +524,19 @@ class CacheService:
                 self._finish_flight(request.key, flight, result)
             return result
 
-    def _waits_on_network(self) -> bool:
-        return getattr(self._store, "waits_on_network", False)
+    def _waits_on_io(self) -> bool:
+        """A store may still say so under the flag's first name, `waits_on_network`."""
+        return any(
+            getattr(self._store, name, False) for name in ("waits_on_io", "waits_on_network")
+        )
 
     async def _off_loop(self, call: Callable[..., T], /, **arguments: Any) -> T:
-        """`call`, on the store threads when the store waits on a network, so the loop goes on.
+        """`call`, on the store threads when the store waits on a disk or a network.
 
         A cancelled caller leaves once the call has ended, so what it evicts next is not written
         after.
         """
-        if not self._waits_on_network():
+        if not self._waits_on_io():
             return call(**arguments)
         work = asyncio.get_running_loop().run_in_executor(
             _store_threads, partial(copy_context().run, partial(call, **arguments))
@@ -955,3 +988,14 @@ def _is_on_event_loop() -> bool:
 def _consume_future_exception(future: asyncio.Future[CacheResult]) -> None:
     if not future.cancelled():
         future.exception()
+
+
+def _forget_the_parents_threads() -> None:
+    global _store_threads
+    _store_threads = _start_store_threads()
+    for service in list(_services):
+        service._forget_other_threads()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_forget_the_parents_threads)
