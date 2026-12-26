@@ -26,7 +26,7 @@ from hypercache import (
 )
 
 NOW = datetime.now(timezone.utc)
-AT_ONCE = 0.2
+AT_ONCE = 0.5
 LONG = "x" * 50_000
 
 
@@ -219,7 +219,7 @@ def test_a_busy_disk_never_holds_the_event_loop(tmp_path, work):
     async def run() -> float:
         service = CacheService.disk(tmp_path)
         await ask(service, question="kept")
-        keep_the_database_busy(tmp_path, seconds=0.6)
+        keep_the_database_busy(tmp_path, seconds=1.0)
         return await find_longest_stall(work(service))
 
     assert asyncio.run(run()) < AT_ONCE

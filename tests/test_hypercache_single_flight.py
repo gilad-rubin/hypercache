@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import asyncio
 import threading
-import time
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
@@ -223,34 +222,29 @@ async def test_a_waiter_reads_an_answer_stored_while_its_leader_was_being_cancel
     assert model.started == ["a"]
 
 
-class _SignallingStore(MemoryStore):
-    """Says when a second caller looked for the answer, just before it waits for the first.
-
-    That is the third read: a leader reads before it takes the lead and once more after."""
+class _SignallingService(CacheService):
+    """Says when a second caller has joined the first one's computation."""
 
     def __init__(self) -> None:
-        super().__init__()
-        self.reads = 0
+        super().__init__(MemoryStore())
         self.second_caller = threading.Event()
 
-    def get(self, key: str):
-        self.reads += 1
-        if self.reads == 3:
+    def _begin_flight(self, key: str, mode: CacheMode):
+        flight = super()._begin_flight(key, mode)
+        if not flight.is_leader:
             self.second_caller.set()
-        return super().get(key)
+        return flight
 
     def wait_for_the_second_caller(self) -> None:
         assert self.second_caller.wait(5), "the second caller never asked"
-        time.sleep(0.1)
 
 
 async def test_a_thread_waiting_on_a_cancelled_tasks_computation_runs_its_own() -> None:
-    store = _SignallingStore()
-    cache = CacheService(store)
+    cache = _SignallingService()
     model = Model()
     [leader] = await start(cache, model, "a")
     waiter = asyncio.create_task(asyncio.to_thread(ask_in_thread, cache, lambda: ANSWER))
-    await asyncio.to_thread(store.wait_for_the_second_caller)
+    await asyncio.to_thread(cache.wait_for_the_second_caller)
     await cancel(leader)
     result = await asyncio.wait_for(waiter, 5)
     assert (result.value, result.source) == (ANSWER, "compute")
@@ -264,17 +258,16 @@ async def test_a_thread_waiting_on_a_cancelled_tasks_computation_runs_its_own() 
 )
 def test_a_thread_waiting_on_a_leader_that_stops_runs_its_own(stopped_by, waiter_gets) -> None:
     """The threads' side of the same rule, with the computation's own failure as the control."""
-    store = _SignallingStore()
-    cache = CacheService(store)
+    cache, leading = _SignallingService(), threading.Event()
 
     def stop():
-        store.wait_for_the_second_caller()
+        leading.set()
+        cache.wait_for_the_second_caller()
         raise stopped_by("stopped")
 
     with ThreadPoolExecutor(2) as threads:
         leader = threads.submit(ask_in_thread, cache, stop)
-        while store.reads < 2:
-            time.sleep(0.001)
+        assert leading.wait(5)
         waiter = threads.submit(ask_in_thread, cache, lambda: ANSWER)
         with pytest.raises(stopped_by):
             leader.result(10)

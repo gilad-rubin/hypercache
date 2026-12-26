@@ -232,7 +232,10 @@ def test_stale_value_refreshes_in_background():
         policy=policy,
         compute=lambda: _slow_counting_result(instance),
     )
-    time.sleep(0.08)
+    deadline = time.monotonic() + 5
+    while cache.get(stale.key) != {"count": 2}:
+        assert time.monotonic() < deadline
+        time.sleep(0.005)
     fresh = cache.run(
         instance=instance,
         operation="embed",
@@ -510,7 +513,7 @@ def test_async_cached_refreshes_in_background():
         first = await instance.answer("hello")
         await asyncio.sleep(0.02)
         stale = await instance.answer("hello")
-        await asyncio.sleep(0.05)
+        await asyncio.gather(*instance.cache._refresh_tasks)
         fresh = await instance.answer("hello")
         assert first["calls"] == 1
         assert stale == first  # stale returns old cached value
